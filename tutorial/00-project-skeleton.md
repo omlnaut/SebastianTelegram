@@ -1,0 +1,191 @@
+# L0 — Project skeleton & dev loop
+
+**Depth:** D (packaging, imports, entrypoints, pytest wiring)
+**Reference:** `fe8708f` — `pyproject.toml`, `.gitignore`, package layout
+
+## Why this step
+
+Before any Telegram or `pi` work, get a package you can install, import, run,
+and test with one command. Every later lesson ends with a failing test that you
+turn green. Getting the project layout and test loop right now prevents
+"works on my machine" import confusion later.
+
+## Concepts in depth
+
+### `pyproject.toml` and the build backend
+
+`pyproject.toml` is both project metadata and build configuration:
+
+```toml
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sebastian-telegram"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+sebastian-telegram = "sebastian_telegram.main:cli"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+```
+
+- **`build-system`** tells pip which backend builds/installs the project. The
+  backend reads `[project]`, discovers the package under `src/`, and installs
+  it into the active environment.
+- **Dependencies at this stage are only what this stage needs.** No runtime
+  dependency yet; `pytest` is the only dev tool. Lesson 1 adds `httpx` and
+  `pytest-asyncio` when the code first needs them.
+- **Version** lives in the package as well (`__version__`) so code can report
+  it and tests can assert the import is real.
+
+### `src/` layout vs flat layout
+
+Source lives in `src/sebastian_telegram/`; tests in `tests/`.
+
+Why not a flat `sebastian_telegram/` at the repo root? With `python -m pytest`
+run from the repo root, Python puts the current directory on `sys.path`. A
+flat package would then be imported from the working tree even if the
+installation is broken, hiding packaging errors. With `src/`, the package is
+only importable when it is installed (editable or otherwise) or when pytest is
+explicitly told to add `src` via `pythonpath`.
+
+That gives two things:
+
+1. Your tests exercise the installed package metadata and entrypoints.
+2. Imports fail loudly if packaging is wrong, instead of accidentally working
+   in the checkout only.
+
+### Editable install mechanics
+
+`pip install -e '.[dev]'` does an **editable** install:
+
+- It installs the `dev` optional dependencies (`pytest`) into `.venv`.
+- It writes metadata plus a small `.pth`/finder hook pointing at
+  `src/sebastian_telegram/`, so edits take effect without reinstalling.
+- It creates console scripts in `.venv/bin/`.
+
+`pip show sebastian-telegram` should show the location as the repo checkout
+(editable). Without `-e`, pip copies files into `site-packages`, and your edits
+would not be picked up until reinstall — a common source of "my change did
+nothing".
+
+### Console scripts
+
+```toml
+[project.scripts]
+sebastian-telegram = "sebastian_telegram.main:cli"
+```
+
+On install, pip generates `.venv/bin/sebastian-telegram`, a tiny Python
+wrapper that imports `sebastian_telegram.main` and calls `cli()`. That matters
+later: the systemd unit can execute this script directly, so the main process
+in `systemctl status` is the bridge itself, not a shell wrapper.
+
+### Module entry
+
+`src/sebastian_telegram/__main__.py` calls `cli()`:
+
+```python
+from .main import cli
+
+if __name__ == "__main__":
+    cli()
+```
+
+Then `python -m sebastian_telegram` and `.venv/bin/sebastian-telegram` are the
+same path.
+
+### Pytest configuration
+
+Put test discovery and import path in `[tool.pytest.ini_options]`:
+
+```toml
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+```
+
+- `testpaths` makes plain `pytest` discover `tests/`.
+- `pythonpath = ["src"]` is pytest's own mechanism for adding `src` to
+  `sys.path` when you have not installed the package yet. Once the package is
+  installed editable, it is redundant but harmless; keep it so a fresh clone's
+  tests still work before install (or drop it and always install editable —
+  pick one rule and stick to it; the reference keeps it).
+- Async test settings (`asyncio_mode`, loop scope) arrive in Lesson 1 with the
+  first async test.
+
+### `.gitignore`
+
+Ignore `.venv/`, `__pycache__/`, `*.egg-info/`, `.pytest_cache/`, `build/`,
+`dist/`. Never commit virtual environments or generated metadata.
+
+## Write these failing tests first
+
+Create `tests/test_skeleton.py` (and `tests/__init__.py` if you want a test
+package):
+
+- `test_package_imports_and_exposes_a_version` — importing
+  `sebastian_telegram` works and `__version__` is a non-empty string.
+- `test_module_entrypoint_exists` — `sebastian_telegram.main.cli` is callable.
+- `test_console_script_points_at_cli` — read `pyproject.toml` with `tomllib`
+  and assert `[project.scripts]["sebastian-telegram"] ==
+  "sebastian_telegram.main:cli"`. This pins the contract the systemd unit
+  relies on.
+
+Run `pytest`; the tests fail because the package does not exist yet.
+
+## Build it
+
+- Create `pyproject.toml` with:
+  - `name = "sebastian-telegram"`, `version = "0.1.0"`,
+    `requires-python = ">=3.12"` (or your installed 3.12+),
+  - `dependencies = []` (nothing needed yet),
+  - `dev = ["pytest>=8"]`,
+  - the console script,
+  - `[tool.setuptools.packages.find] where = ["src"]`,
+  - pytest `testpaths`/`pythonpath`.
+- Create `src/sebastian_telegram/__init__.py` with `__version__ = "0.1.0"`.
+- Create `src/sebastian_telegram/__main__.py` calling `cli()`.
+- Create a minimal `src/sebastian_telegram/main.py` whose `cli()` prints a
+  placeholder or does nothing yet.
+- Add `.gitignore`.
+- Create a virtualenv and install the package editable with dev extras:
+
+  ```bash
+  python3 -m venv .venv
+  .venv/bin/pip install -e '.[dev]'
+  ```
+
+## Verify
+
+- `.venv/bin/pytest` (or `.venv/bin/python -m pytest`) goes green.
+- `.venv/bin/sebastian-telegram` and `.venv/bin/python -m sebastian_telegram`
+  both run.
+- `.venv/bin/pip show sebastian-telegram` shows the editable install, and
+  `.venv/bin/python -c "import sebastian_telegram; print(sebastian_telegram.__file__)"`
+  points into `src/sebastian_telegram/`.
+- Inspect `.venv/bin/sebastian-telegram`: it should be a small generated
+  wrapper, not your source file.
+
+## If you get stuck
+
+- "No module named sebastian_telegram" while running tests: check
+  `pythonpath = ["src"]` in the pytest config, or the editable install.
+- Console script missing: reinstall after adding `[project.scripts]`.
+- Edits not taking effect: you probably installed non-editable; reinstall with
+  `-e`.
+- Wrong Python version: make sure `.venv/bin/python --version` is 3.12+ and
+  that you invoke `.venv/bin/pytest`, not a global pytest from another Python.
+
+## Reference
+
+`fe8708f` — `pyproject.toml`, `.gitignore`, `src/sebastian_telegram/__init__.py`,
+`__main__.py`, `main.py`.

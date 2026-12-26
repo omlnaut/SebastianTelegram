@@ -1,0 +1,210 @@
+# L5 — Delivery and failure semantics
+
+**Depth:** D (behavioural design)
+**Reference:** `e78471b` (#4) — `bridge.py`; tests `test_bridge.py` delivery
+section, `test_pi_adapter.py` length tests; fixtures `length.jsonl`,
+`delta_stream.jsonl`
+
+## Why this step
+
+The walking skeleton posts `result.text` or a generic notice. That is
+dishonest in four ways:
+
+1. Telegram rejects messages over 4 096 characters. A long answer must arrive
+   intact, not truncated or errored.
+2. `pi` can hit the model's output limit (`stopReason=length`) and still exit 0:
+   the text is real but incomplete. Passing it off as final lies to the user.
+3. `pi` can stop with `stopReason=error` or `aborted` *while exiting 0*. The
+   exit code alone is not the success signal.
+4. A failed turn should tell the user something useful (exit code, stop reason,
+   stderr tail) without leaking the token, and must not post partial output as
+   if it were an answer.
+
+## Concepts
+
+### One delivery rule: message or document
+
+- Threshold: 3 500 characters (plain Telegram limit is 4 096; the decision
+  picked 3 500 for headroom).
+- `<= 3 500`: `sendMessage` plain text, `reply_to=update.message_id`.
+- `> 3 500`: `sendDocument` (add it to the `Telegram` Protocol and
+  `BotApiClient` in this lesson) with:
+  - bytes = the answer encoded as **exact UTF-8** (no truncation, no added
+    newline, no Markdown conversion);
+  - filename `tg-<chat_id>-<UTC timestamp>.md`, stamp formatted
+    `YYYYMMDDTHHMMSSZ` from the injected wall clock;
+  - content type `text/markdown`;
+  - `reply_to=update.message_id`, no caption.
+- The threshold decides by character count (`len(text)`), including a truncated
+  answer with its warning appended.
+
+### Success or failure?
+
+Define one predicate over `TurnResult`:
+
+```text
+failed = result.aborted
+      or result.exit_code != 0
+      or result.stop_reason in {"error", "aborted", "none"}
+```
+
+`"none"` means no final assistant `message_end` gave a stop reason — treat it
+as a failure, not success. `"stop"` is the only normal success. `"length"` is
+its own branch. `"toolUse"` / `"pending"` should not be the final assistant
+message's reason; if they somehow are, the predicate still decides.
+
+### The three non-success branches
+
+- **Failure** (`failed`):
+  - Withhold `result.text` entirely (even partial or aborted output).
+  - Answer = failure notice: `turn failed (exit <code>[, <stop_reason>]): <tail>`
+    where `stop_reason` is included only when present and not `none`; the tail
+    is `error_summary` whitespace-collapsed and cut to 300 characters with
+    `...`. Scrub the whole notice against the token as well.
+  - Log `event=turn_failed` with chat/update/session/exit/stop/scrubbed stderr.
+  - Notice is still delivered through the same 3 500 threshold rule.
+- **`stopReason=length`** (and not otherwise failed):
+  - `partial = result.text.rstrip()`.
+  - Warning: `⚠️ output truncated: the assistant hit the length limit, so this
+    answer is incomplete.`
+  - Answer = `partial + "\n\n" + warning` if partial, else warning alone.
+  - Delivered normally; a long truncated answer becomes a document carrying
+    both partial text and warning.
+  - Log `turn_done` with `truncated=true`.
+- **Empty success**:
+  - `result.text` is blank → answer `(no output)`.
+  - Log `turn_done` with `chars=len(answer)`.
+
+### Why plain text, not Telegram Markdown
+
+Telegram's legacy Markdown is not CommonMark and its HTML mode requires
+escaping every `<`, `>`, `&`. The decision is plain text (no `parse_mode`), so
+`_underscores_`, backticks and asterisks arrive exactly as written. Documents
+are `.md` only as a filename/type; their bytes are the model's text untouched.
+
+## Write these failing tests first
+
+In `tests/test_bridge.py`:
+
+- `test_a_3_000_character_answer_arrives_as_a_message_not_a_file` — 3 000-char
+  result; one `send_message`, no document.
+- `test_the_3_500_character_threshold_decides_message_or_document` —
+  parameterise around the boundary: 3 500 → message; 3 501 → document.
+- `test_a_long_answer_arrives_as_a_markdown_document_with_no_truncated_bytes`
+  — e.g. 6 000 chars of varied Unicode; assert document `filename` matches
+  `tg-7-<stamp>.md`, `data == text.encode("utf-8")` exactly, content type,
+  `reply_to`, no `send_message`.
+- `test_a_length_stop_reason_posts_the_partial_text_with_a_truncation_warning`
+  — result `("partial answer", "length", False, 0, "")` → message equals
+  `"partial answer\n\n⚠️ output truncated: ..."`; log `turn_done` has
+  `truncated=true`.
+- `test_a_long_length_truncated_answer_arrives_as_a_document_carrying_the_warning`
+  — > 3 500-char partial with `length` → document containing partial + warning.
+- `test_an_error_stop_reason_is_a_failure_even_though_pi_exits_zero` — result
+  `("partial out", "error", False, 0, "provider blew up")` → notice contains
+  `turn failed (exit 0, error): provider blew up`, does **not** contain
+  `partial out`.
+- `test_an_aborted_response_withholds_partial_output_and_posts_a_notice` —
+  result aborted with text → notice only, no partial text.
+- `test_a_non_zero_exit_withholds_partial_output_even_with_a_stop_reason` —
+  exit 1 + `stop_reason="error"` → notice only; notice includes exit 1.
+- `test_a_failed_turn_posts_a_notice_and_the_next_message_still_runs` (from L4,
+  now with exact notice shape).
+- `test_the_failure_notice_tail_is_bounded_and_scrubbed` — long stderr tail
+  truncated to ≤300 chars with `...`; token in stderr absent from notice.
+
+In `tests/test_pi_adapter.py`:
+
+- `test_a_length_stop_reason_reaches_the_bridge_without_thinking_or_tool_text`
+  — `length.jsonl` yields text `"partial answer"`, `stop_reason == "length"`.
+- `test_the_text_comes_from_the_last_message_end_never_from_deltas` —
+  `delta_stream.jsonl`.
+
+In `tests/test_telegram_adapter.py` (now adding the upload method):
+
+- `test_send_message_carries_no_parse_mode` — the JSON body has exactly
+  `chat_id`, `text` and optional `reply_to_message_id`.
+- `test_send_document_uploads_the_exact_bytes` — multipart form fields
+  `chat_id`, optional `caption`/`reply_to_message_id`, and a `document` part
+  with the filename, exact bytes and content type `text/markdown`; `httpx`
+  sends multipart when you pass `files={"document": (filename, data,
+  "text/markdown")}` alongside `data=form`.
+
+## Build it
+
+In `bridge.py`, extract pure helpers so they are easy to test directly and to
+narrate in logs:
+
+- `_MAX_MESSAGE_CHARS = 3500` (prefixed constant, not a bare magic number).
+- `_FAILED_STOP_REASONS = frozenset({"error", "aborted", "none"})`.
+- `answer_filename(chat_id, completed_at) -> str`.
+- `failure_notice(result) -> str`.
+- `truncation_warning(stop_reason) -> str`.
+- `_failed(result) -> bool`.
+
+`Bridge._run_turn` flow after `result = await handle.result()`:
+
+1. Log `turn_start` at spawn; `turn_spawn_failed` if `start()` raises `OSError`
+   (send a scrubbed `turn failed to start: ...` notice; nothing to kill).
+2. Choose the answer via the branches above.
+3. `await self._deliver(chat_id, update.message_id, answer)`.
+4. Log the outcome (`turn_failed` or `turn_done` with `chars` and
+   `truncated`). Note: L10 adds the intentional-stop branch before this; keep
+   the structure ready for it.
+
+`_deliver(chat_id, reply_to, text)` implements the threshold and calls the
+Telegram port.
+
+In `telegram.py`, extend the port and adapter with:
+
+```python
+async def send_document(
+    self,
+    chat_id: int,
+    filename: str,
+    data: bytes,
+    caption: str | None = None,
+    reply_to: int | None = None,
+) -> None: ...
+```
+
+Send `data` as multipart form fields (`chat_id` as a string) with
+`files={"document": (filename, data, "text/markdown")}`; the adapter already
+scrubs errors, so nothing new leaks here.
+
+## Verify
+
+### Automated
+
+`pytest tests/test_bridge.py tests/test_pi_adapter.py tests/test_telegram_adapter.py`
+green.
+
+### Live check (real Telegram)
+
+Run the service as in L4, then from your phone:
+
+1. Ask for an answer longer than 4 000 characters, e.g. "Write 120 short lines,
+   numbered 1 to 120, each saying line N." Confirm a `.md` document arrives
+   (not a truncated message), download/inspect it, and check its bytes match
+   what `pi` produced.
+2. Ask for a very large answer so the model hits its output limit (stop reason
+   `length`), and check the truncation warning is visible.
+3. Force a failure if you can (e.g. point `SEBASTIAN_TELEGRAM_PI_BIN` at a
+   nonexistent binary on a restart) and confirm you get a
+   `turn failed to start: ...` notice instead of silence, with no token.
+
+## If you get stuck
+
+- Character vs byte count: the threshold uses characters; encoding to UTF-8
+  happens only for the document bytes.
+- Filename timestamp: use UTC (`timezone.utc`) and format
+  `%Y%m%dT%H%M%SZ`, not local time.
+- Prompts beginning with `-` or containing Markdown syntax: don't add escaping
+  and don't set `parse_mode`; the answers are plain text.
+- Token in notice: scrub at the end of notice construction, not only in the
+  adapter.
+
+## Reference
+
+`e78471b` — `src/sebastian_telegram/bridge.py`; `tests/test_bridge.py`
+(delivery tests), `tests/test_pi_adapter.py`, `tests/fixtures/{length,delta_stream}.jsonl`.
