@@ -1,6 +1,7 @@
+---
 name: tutorial
 description: A skill for guiding the human through re-implementing the repository, with the goal of helping them understand its inner workings and concepts.
--------
+---
 # Tutorial Skill
 
 Create a tutorial for re-implementing this repo from scratch, so the human can understand what is actually going on.
