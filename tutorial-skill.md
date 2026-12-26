@@ -6,10 +6,12 @@ Reference implementation: the `integration/...` branch contains a complete imple
 
 ## How to structure the lessons
 
-- Start simple, show that the easy path works. Then introduce/point out problems, which then get fixed (making the state more and more complex, but starting from a manageable easy solution. Even if that means that larger parts have to be re-implemented later). Think top-down: easy main use-case first, then get into the nitty-gritty of what can go wrong.
-- Only introduce concepts and give syntax examples where needed. No full implementation; that is supposed to be done by hand by the human.
-- Every coding (or else) task should result in a verifiable change — verifiable by the human. Vertical slices are probably a good idea.
+- **Top-down** Start simple, show that the easy path works. Then introduce/point out problems, which then get fixed (making the state more and more complex, but starting from a manageable easy solution. Even if that means that larger parts have to be re-implemented later)
+- **Focus on concepts** Only introduce concepts and give syntax examples where needed. No full implementation; that is supposed to be done by hand by the human.
+- **Verifiable increments** Every lesson should result in a verifiable change — verifiable by the human. Vertical slices are probably a good idea.
+	- if possible, include automated tests (to be written by the human) that fail at the start of the tutorial. goal is to have the human see how the systems breaks, or where it doesn't behave like intended yet
 
 ## Deliverable
-
-From these instructions, give an overview of which lessons would be created and what they would be about.
+1. Identify which technologies/concepts are needed for full understanding. For each, ask the user if/how much they want to include that in the tutorial
+2. Create the full lesson plan (phases, lessons, short descriptions) and ask the user for confirmation
+3. Once confirmation is given, create the tutorial in a dedicated tutorial/ dir
