@@ -54,8 +54,9 @@ Why not a flat `sebastian_telegram/` at the repo root? With `python -m pytest`
 run from the repo root, Python puts the current directory on `sys.path`. A
 flat package would then be imported from the working tree even if the
 installation is broken, hiding packaging errors. With `src/`, the package is
-only importable when it is installed (editable or otherwise) or when pytest is
-explicitly told to add `src` via `pythonpath`.
+only importable when it is installed (editable or otherwise) — provided you do
+not configure pytest to add `src` to the path (no `pythonpath = ["src"]`; that
+would defeat the whole point).
 
 That gives two things:
 
@@ -105,20 +106,19 @@ same path.
 
 ### Pytest configuration
 
-Put test discovery and import path in `[tool.pytest.ini_options]`:
+Put test discovery in `[tool.pytest.ini_options]`:
 
 ```toml
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src"]
 ```
 
 - `testpaths` makes plain `pytest` discover `tests/`.
-- `pythonpath = ["src"]` is pytest's own mechanism for adding `src` to
-  `sys.path` when you have not installed the package yet. Once the package is
-  installed editable, it is redundant but harmless; keep it so a fresh clone's
-  tests still work before install (or drop it and always install editable —
-  pick one rule and stick to it; the reference keeps it).
+- Do **not** add `pythonpath = ["src"]`. It looks convenient, but it puts
+  `src/` on `sys.path` and lets tests import from the checkout even when the
+  package is not installed or packaging is broken — exactly the failure mode
+  the `src/` layout exists to catch. The rule is simple: install the package
+  editable (`pip install -e '.[dev]'`) before running tests.
 - Async test settings (`asyncio_mode`, loop scope) arrive in Lesson 1 with the
   first async test.
 
@@ -151,7 +151,7 @@ Run `pytest`; the tests fail because the package does not exist yet.
   - `dev = ["pytest>=8"]`,
   - the console script,
   - `[tool.setuptools.packages.find] where = ["src"]`,
-  - pytest `testpaths`/`pythonpath`.
+  - pytest `testpaths` (and no `pythonpath`).
 - Create `src/sebastian_telegram/__init__.py` with `__version__ = "0.1.0"`.
 - Create `src/sebastian_telegram/__main__.py` calling `cli()`.
 - Create a minimal `src/sebastian_telegram/main.py` whose `cli()` prints a
@@ -177,8 +177,9 @@ Run `pytest`; the tests fail because the package does not exist yet.
 
 ## If you get stuck
 
-- "No module named sebastian_telegram" while running tests: check
-  `pythonpath = ["src"]` in the pytest config, or the editable install.
+- "No module named sebastian_telegram" while running tests: install the
+  package editable (`pip install -e '.[dev]'`) and invoke tests with
+  `.venv/bin/pytest` from the repo root.
 - Console script missing: reinstall after adding `[project.scripts]`.
 - Edits not taking effect: you probably installed non-editable; reinstall with
   `-e`.

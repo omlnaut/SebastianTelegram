@@ -123,3 +123,7 @@ lessons may only fake or defer it:
   text or config repr.
 - Transport failures never send the same message twice.
 - State survives restarts; queued in-memory work does not.
+
+# Open points
+- move to poetry/uv
+- consider docker deployment
