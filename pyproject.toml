@@ -17,5 +17,6 @@ packages = [{ include = "sebastian_telegram", from = "src" }]
 [dependency-groups]
 dev = [
     "pytest (>=9.2.0,<10.0.0)",
-    "ipykernel (>=7.4.0,<8.0.0)"
+    "ipykernel (>=7.4.0,<8.0.0)",
+    "dotenv (>=0.9.9,<0.10.0)"
 ]
