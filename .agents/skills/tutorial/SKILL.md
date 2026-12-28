@@ -16,6 +16,38 @@ Reference implementation: the `integration/...` branch contains a complete imple
 - **Verifiable increments** Every lesson should result in a verifiable change — verifiable by the human. Vertical slices are probably a good idea.
 	- if possible, include automated tests (to be written by the human) that fail at the start of the tutorial. goal is to have the human see how the systems breaks, or where it doesn't behave like intended yet
 
+## Depth D is the default
+
+Every lesson in this repo is written at depth D (full conceptual depth). A
+lesson must contain everything the human needs to implement that slice without
+reading the reference code. In particular, when a lesson introduces an
+external system (HTTP API, CLI, systemd, filesystem, protocol), include:
+
+- **A hands-on playground step before coding.** Show how to poke at the real
+  system by hand from a Jupyter notebook, REPL, or terminal: credentials, the
+  exact method/command, how to inspect the raw response or output, and the
+  observations that matter. This is a tutorial, not an API reference dump.
+- **The exact interface contract used by this lesson.** Method/command names,
+  endpoint URLs or argv shapes, every request field/flag the lesson uses with
+  its type and whether it is required, the response/output shape, and the
+  specific error envelopes. Say where the values live in the response (for
+  example `raw["message"]["chat"]["id"]`), not just that they exist. Do not
+  rely on the human guessing fields or reading the reference implementation.
+- **Long-running/lifecycle mechanics.** If the slice is a client, server,
+  subprocess, loop, or supervisor, explain the control flow: what is one
+  iteration, where blocking happens, how state (offsets, cursors, sessions)
+  is carried across iterations, how timeouts interact (server-side vs client
+  timeout), how errors are contained, and how shutdown/cancellation works.
+  A short pseudocode/control-flow sketch is appropriate; full solution code is
+  not.
+- **Failure modes you will actually hit.** Concrete messages/symptoms (e.g.
+  `409 Conflict`, `timeout` too short, missing field on a non-text update)
+  and what causes them.
+
+If a lesson's "Build it" section lists a behaviour or field that the concepts
+section did not explain, the lesson is incomplete. Check each lesson against
+this list before finishing it.
+
 ## Deliverable
 1. Identify which technologies/concepts are needed for full understanding. For each, ask the user if/how much they want to include that in the tutorial
 2. Create the full lesson plan (phases, lessons, short descriptions) and ask the user for confirmation

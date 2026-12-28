@@ -19,6 +19,48 @@ runs on one session id forked the transcript into two leaves). That makes
 serialisation per chat mandatory — the next lessons handle scheduling — but
 first you need one turn to run and be readable.
 
+## Before coding: explore the `pi` CLI by hand
+
+Run one turn in a terminal (or a notebook cell) from `~/vault` before writing
+the adapter. The command is the contract you are about to wrap:
+
+```bash
+cd ~/vault
+pi --mode json -p --session-id tg-playground -- "Reply with the word ok."
+```
+
+Read the raw JSONL on stdout line by line. A turn ends with an assistant
+`message_end` whose `content` contains `thinking`, `text` and possibly
+`toolCall` blocks, and usually a final `agent_settled` event. You will also
+see intermediate `message_end` events with `stopReason: "toolUse"`; only the
+**last** assistant `message_end` is the answer.
+
+Try the following before implementing anything:
+
+- Pipe the output through a JSONL viewer or a small Python loop and print each
+  event's `type`, `message.stopReason`, and content block types. Confirm that
+  `text_delta`/`message_update` events are not the authoritative answer.
+- Run the same `--session-id` again and ask `What did I just ask?` to see that
+  the session survives the process and is scoped to `~/vault`.
+- Run a prompt starting with `-` with and without the `--` separator to see
+  why the separator is required.
+- Check `pi --help` for the flags on your installed version, and confirm the
+  process's exit code when the prompt succeeds or fails.
+- Run a prompt that takes a while and inspect how tool output appears; later
+  lessons need to keep reading stdout and stderr while the process runs.
+
+A minimal Python inspection snippet for a saved output file:
+
+```python
+import json, pathlib
+for line in pathlib.Path("turn.jsonl").read_text().splitlines():
+    try:
+        event = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    print(event.get("type"), event.get("message", {}).get("stopReason"))
+```
+
 ## Concepts
 
 ### The `pi` CLI contract

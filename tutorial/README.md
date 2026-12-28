@@ -16,17 +16,23 @@ here.
 Each lesson has the same shape:
 
 1. **Why this step** — the problem the slice solves and what it changes.
-2. **Concepts in depth** — the external protocol, failure mode or design idea
-   you need, including the edge cases and trade-offs behind it. Syntax
+2. **Before coding: explore the external system** — when a lesson introduces
+   an external API, CLI or service, you first poke at it by hand (notebook,
+   REPL or terminal) to see the real method names, request fields, responses
+   and timing before writing code.
+3. **Concepts in depth** — the external protocol, failure mode or design idea
+   you need, including the exact signatures/fields the lesson uses and the
+   edge cases and trade-offs behind it. For long-running clients this includes
+   how the loop, timeouts, offsets/state and shutdown actually work. Syntax
    examples appear only where they help.
-3. **Write these failing tests first** — behaviours and assertions. You write
+4. **Write these failing tests first** — behaviours and assertions. You write
    the pytest code yourself. Run it and watch it fail for the right reason.
-4. **Build it** — the interfaces and rules the implementation must honour, not
+5. **Build it** — the interfaces and rules the implementation must honour, not
    the code.
-5. **Verify** — automated checks plus, where useful, a live check against the
+6. **Verify** — automated checks plus, where useful, a live check against the
    real external system (a real Telegram bot, real `pi` in `~/vault`, real
    systemd on the host).
-6. **If you get stuck** — hints, then pointers to the reference files/commits.
+7. **If you get stuck** — hints, then pointers to the reference files/commits.
 
 The path is deliberately top-down. Lesson 1 builds the simplest Telegram
 listener and lets you *see* the token leak through an error or log line before
