@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=68"]
-build-backend = "setuptools.build_meta"
+requires = ["poetry-core>=2.0"]
+build-backend = "poetry.core.masonry.api"
 
 [project]
 name = "sebastian-telegram"
@@ -8,11 +8,13 @@ version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = []
 
-[project.optional-dependencies]
-dev = ["pytest>=8"]
-
 [project.scripts]
 sebastian-telegram = "sebastian_telegram.main:cli"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.poetry]
+packages = [{ include = "sebastian_telegram", from = "src" }]
+
+[dependency-groups]
+dev = [
+    "pytest (>=9.2.0,<10.0.0)"
+]
