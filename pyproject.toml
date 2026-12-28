@@ -6,7 +6,7 @@ build-backend = "poetry.core.masonry.api"
 name = "sebastian-telegram"
 version = "0.1.0"
 requires-python = ">=3.12"
-dependencies = []
+dependencies = ["httpx (>=0.29.0,<0.30.0)"]
 
 [project.scripts]
 sebastian-telegram = "sebastian_telegram.main:cli"
@@ -16,5 +16,6 @@ packages = [{ include = "sebastian_telegram", from = "src" }]
 
 [dependency-groups]
 dev = [
-    "pytest (>=9.2.0,<10.0.0)"
+    "pytest (>=9.2.0,<10.0.0)",
+    "ipykernel (>=7.4.0,<8.0.0)"
 ]
