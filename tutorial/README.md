@@ -127,3 +127,4 @@ lessons may only fake or defer it:
 # Open points
 - move to poetry/uv
 - consider docker deployment
+- health check in homeassistant
