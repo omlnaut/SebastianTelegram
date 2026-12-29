@@ -35,6 +35,26 @@ dishonest in four ways:
     `YYYYMMDDTHHMMSSZ` from the injected wall clock;
   - content type `text/markdown`;
   - `reply_to=update.message_id`, no caption.
+
+### Wall clock as a port
+
+Generating a filename from the current time is the first place the bridge needs
+the wall clock. Inject it as a port so tests can pin the timestamp instead of
+matching `datetime.now()`:
+
+```python
+class Clock(Protocol):
+    def now(self) -> float: ...
+
+class SystemClock:
+    def now(self) -> float:
+        return time.time()
+```
+
+`answer_filename(chat_id, completed_at)` takes `completed_at = clock.now()` (wall
+time in seconds) when the answer is prepared, converts it with `timezone.utc`,
+and formats it `%Y%m%dT%H%M%SZ`. `Bridge` takes the `clock` port;
+`build_service` defaults it to `SystemClock()` and lets tests inject a fake.
 - The threshold decides by character count (`len(text)`), including a truncated
   answer with its warning appended.
 
@@ -63,6 +83,9 @@ message's reason; if they somehow are, the predicate still decides.
     `...`. Scrub the whole notice against the token as well.
   - Log `event=turn_failed` with chat/update/session/exit/stop/scrubbed stderr.
   - Notice is still delivered through the same 3 500 threshold rule.
+- **Spawn failure**: if `start()` itself raises `OSError`, there is no
+  `TurnResult`; log `turn_spawn_failed` and post the scrubbed notice
+  `turn failed to start: <error>` instead.
 - **`stopReason=length`** (and not otherwise failed):
   - `partial = result.text.rstrip()`.
   - Warning: `⚠️ output truncated: the assistant hit the length limit, so this
@@ -83,6 +106,9 @@ escaping every `<`, `>`, `&`. The decision is plain text (no `parse_mode`), so
 are `.md` only as a filename/type; their bytes are the model's text untouched.
 
 ## Write these failing tests first
+
+Extend `tests/fakes.py` with `FakeClock`, whose `now()` returns a fixed wall
+value that tests choose, so filename assertions are deterministic.
 
 In `tests/test_bridge.py`:
 
@@ -125,28 +151,35 @@ In `tests/test_telegram_adapter.py` (now adding the upload method):
 - `test_send_message_carries_no_parse_mode` — the JSON body has exactly
   `chat_id`, `text` and optional `reply_to_message_id`.
 - `test_send_document_uploads_the_exact_bytes` — multipart form fields
-  `chat_id`, optional `caption`/`reply_to_message_id`, and a `document` part
-  with the filename, exact bytes and content type `text/markdown`; `httpx`
-  sends multipart when you pass `files={"document": (filename, data,
+  `chat_id` and optional `reply_to_message_id`, and a `document` part with the
+  filename, exact bytes and content type `text/markdown`; `httpx` sends
+  multipart when you pass `files={"document": (filename, data,
   "text/markdown")}` alongside `data=form`.
 
 ## Build it
+
+Add `clock.py` with the `Clock` Protocol (`now()`) and `SystemClock` (`time.time()`).
+Update `Bridge` to take `clock`, and `build_service` to inject `SystemClock()`
+unless a `clock` override is passed.
 
 In `bridge.py`, extract pure helpers so they are easy to test directly and to
 narrate in logs:
 
 - `_MAX_MESSAGE_CHARS = 3500` (prefixed constant, not a bare magic number).
 - `_FAILED_STOP_REASONS = frozenset({"error", "aborted", "none"})`.
+- `_NOTICE_TAIL_LIMIT = 300` (the failure-notice stderr tail limit).
 - `answer_filename(chat_id, completed_at) -> str`.
 - `failure_notice(result) -> str`.
-- `truncation_warning(stop_reason) -> str`.
+- `truncation_warning(stop_reason) -> str` (interpolates the reason into the
+  warning; this lesson calls it with `"length"`).
 - `_failed(result) -> bool`.
 
 `Bridge._run_turn` flow after `result = await handle.result()`:
 
 1. Log `turn_start` at spawn; `turn_spawn_failed` if `start()` raises `OSError`
    (send a scrubbed `turn failed to start: ...` notice; nothing to kill).
-2. Choose the answer via the branches above.
+2. Choose the answer via the branches above; read
+   `completed_at = self._clock.now()` when preparing the answer.
 3. `await self._deliver(chat_id, update.message_id, answer)`.
 4. Log the outcome (`turn_failed` or `turn_done` with `chars` and
    `truncated`). Note: L10 adds the intentional-stop branch before this; keep
@@ -163,12 +196,13 @@ async def send_document(
     chat_id: int,
     filename: str,
     data: bytes,
-    caption: str | None = None,
     reply_to: int | None = None,
 ) -> None: ...
 ```
 
-Send `data` as multipart form fields (`chat_id` as a string) with
+Extend `_call` with the `data` and `files` parameters it needs for multipart
+uploads (they were not needed before this lesson). Send the form field
+`chat_id` as a string and optional `reply_to_message_id`, with
 `files={"document": (filename, data, "text/markdown")}`; the adapter already
 scrubs errors, so nothing new leaks here.
 

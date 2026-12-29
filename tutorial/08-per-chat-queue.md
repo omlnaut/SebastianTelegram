@@ -43,7 +43,6 @@ Scheduler
   _workers: dict[chat_id, _ChatWorker]
   submit(update)         # enqueue message, mark it, wait for its turn
   react(update, emoji)   # best-effort reaction
-  begin_turn() -> Turn   # stamped from clock.monotonic()
 
 _ChatWorker
   queue: asyncio.Queue[QueuedMessage]
@@ -75,8 +74,7 @@ Worker loop:
   settled** (an `asyncio.Event` set in a `finally` around the reaction in
   `submit`) before setting 👀 — otherwise the 👀 call could arrive before ⏳
   and Telegram would show only one or the wrong order.
-- Set `turn = scheduler.begin_turn()`, run the message, clear `turn` in
-  `finally`.
+- Set `turn = Turn()`, run the message, clear `turn` in `finally`.
 - `queue.task_done()`; resolve `item.done` with any failure; if the queue is
   empty, set `task = None` and return. No `await` between checking empty and
   returning, and `submit` enqueues before it looks for a worker, so an item
@@ -120,11 +118,13 @@ non-empty queue.)
 
 ### `Turn` marks the one running turn
 
-L8 introduces a small `Turn` object with a `started_at` monotonic stamp from
-`Scheduler.begin_turn()` (read from the injected clock). It makes "is a turn
-running?" a single value (`worker.turn is not None`) and gives L11 the start
-stamp it needs for elapsed time. L10 extends `Turn` with the stop/completion
-fields and the turn-handle rendezvous; don't add those until then.
+L8 introduces a minimal `Turn` marker object, held in `worker.turn` while a
+turn runs. It has no fields yet; its job right now is to be the single source
+of truth for "is a turn running?" (`worker.busy` and later `/status` derive
+from `worker.turn is not None`, never from a parallel boolean). The worker
+creates `Turn()` when it starts an item and clears it in `finally`. L10 adds
+stop/completion state and the turn-handle rendezvous; L11 adds the monotonic
+start stamp `/status` needs.
 
 ## Write these failing tests first
 
@@ -141,7 +141,6 @@ In `tests/test_telegram_adapter.py`:
 
 - `test_set_reaction_sends_one_emoji` — exact payload shape above; no token
   leak in errors.
-- `FakeTelegram.send_gate`/`send_started` if you need to hold delivery open.
 
 Tests in `tests/test_bridge.py`:
 
@@ -177,23 +176,22 @@ Tests in `tests/test_bridge.py`:
 
 ## Build it
 
-- `telegram.py`: add `set_reaction` to the Protocol and `BotApiClient`
-  (single-attempt in this lesson; retries in L6 already apply because `_call`
-  is shared).
+- `telegram.py`: add `set_reaction` to the Protocol and `BotApiClient`; its
+  retries from L6 already apply because `_call` is shared, so add
+  `setMessageReaction` to `_IDEMPOTENT_METHODS` now that the method exists.
 - `scheduler.py`:
   - Constants `HOURGLASS = "⏳"`, `EYES = "👀"`, `QUEUED_PREFIX = "sent while
     you were working: "` (the stop grace constant arrives in L10).
   - `frame_prompt`, `QueuedMessage` (update, prompt, queued, `done` future,
-    `marked` event), `Turn` (`started_at` only), `_ChatWorker`, `Scheduler`.
-  - Callback passed into `Scheduler`: `run_message(update, prompt, turn)`
+    `marked` event), `Turn` (empty marker for now), `_ChatWorker`, `Scheduler`.
+  - Callback passed into `Scheduler`: `run_message(update, prompt)`
     (implemented in `Bridge`). `start_new_session` arrives in L9.
   - `Scheduler.react` wraps `telegram.set_reaction`, logging `reaction_failed`
     through `scrub_exception`; pass `secret=config.token` into the scheduler so
     the worst-case error never leaks the token.
 - `bridge.py`:
-  - Change `_run_turn(update, prompt, turn)` to accept the `Turn` (unused until
-    L10).
-  - Construct a `Scheduler` with `self._run_turn`.
+  - Construct a `Scheduler` with `self._run_turn`; `_run_turn` keeps its
+    `(update, prompt)` signature until L10 needs the turn object.
   - `_dispatch(update)` creates a task running `_handle_update_safely`.
   - `_handle_update_safely` awaits `handle_update`, which now simply calls
     `scheduler.submit(update)` for normal messages (plus filters); frontier

@@ -59,12 +59,25 @@ L8's queue holds `QueueItem = QueuedMessage | QueuedNewSession`.
 - `/new` sends no confirmation message in the reference. (If you add one, keep
   the tests clear; the settled behaviour is silence.)
 
-### Session generations
+### Session generations & persisted sessions
 
-`sessions[chat_id]` in state initially absent; `session_for` defaults to
-`tg-<chat_id>`.
+Until now the session id was always the deterministic `tg-<chat_id>`, so L7's
+state file only needed `offset`. `/new` makes the chosen session non-default,
+so this lesson extends the JSON file with a chat-to-session mapping:
 
-`start_new_session(chat_id)`:
+```json
+{
+  "offset": 42,
+  "sessions": {"7": "tg-7-1", "-100123": "tg--100123"}
+}
+```
+
+- `session_for(chat_id)`: the persisted value or the default `tg-<chat_id>`
+  (note the double dash for negative chat IDs: chat `-100123` → `tg--100123`).
+- `remember_session(chat_id, session_id)`: stores the chosen id in state.
+- JSON object keys are strings: convert chat ids back to `int` on load.
+
+`sessions[chat_id]` in state is initially absent; `start_new_session(chat_id)`:
 
 1. Compute current generation: for `tg-<chat_id>` → 0; for
    `tg-<chat_id>-<n>` → `n` if suffix is digits; anything else → 0.
@@ -73,6 +86,11 @@ L8's queue holds `QueueItem = QueuedMessage | QueuedNewSession`.
 4. Log `event=session_new` with chat, update and session.
 5. Never reuse a generation: after a restart the persisted value determines
    the next number.
+
+Before spawning a message's turn, `_run_turn` calls
+`remember_session(chat_id, session_for(chat_id))` and persists, so the session
+actually used is recorded even before the turn completes, which makes the
+chosen session survive a restart.
 
 Minting happens at the marker's queue position, not when the `/new` update
 arrives, so arrival ordering and execution ordering agree.
@@ -117,6 +135,9 @@ Bridge tests:
   `/status` and the queue-depth counter exist.)
 - `test_new_generation_survives_a_restart` — `/new` → `tg-7-1`; new bridge with
   same state path; next `/new` → `tg-7-2`, never back to `tg-7-1`.
+- `test_a_persisted_session_is_used_after_a_restart` — pre-write state with
+  `sessions={"7": "tg-7-custom"}`; next message uses `tg-7-custom`. (The state
+  file stores a string; generation parsing only decides the next `/new`.)
 - `test_new_command_works_with_a_botname_suffix` — `/new@mybot` behaves like
   `/new`.
 - `test_a_failed_new_application_leaves_the_update_unhandled` — optional: if
@@ -124,8 +145,13 @@ Bridge tests:
 - `test_messages_after_failed_turn_before_new_use_old_session` — optional
   ordering check if you want to pin failure+marker interaction.
 
-State tests (generation minting arrives here with `/new`):
+State tests (session mapping and generation minting arrive here with `/new`):
 
+- `test_state_round_trips_offset_and_sessions` — save then reload in a new
+  `StateStore` gives the same int-keyed sessions and offset.
+- `test_session_id_defaults_to_the_chat_id_and_keeps_the_sign` — chat `-7`
+  default is `tg--7`.
+- `test_a_persisted_session_wins_over_the_default`.
 - `test_start_new_session_increments_and_never_reuses` — base `tg-7` →
   `tg-7-1` → `tg-7-2`; reload the same state file and the next is `-3`.
 - `test_generation_parsing_edge_cases` — persisted `tg-7-2` → `-3`; a
@@ -142,6 +168,8 @@ State tests (generation minting arrives here with `/new`):
     `await self._scheduler.submit_new(update)` and return.
   - `_start_new_session(update)`: `self._state.start_new_session(chat_id)`;
     `self._state.persist()`; log `session_new`.
+  - In `_run_turn`, before spawning: `remember_session(chat_id,
+    session_for(chat_id))` and `persist()`.
   - Pass `self._start_new_session` as the scheduler's `start_new_session`
     callback (and keep passing `self._run_turn`).
 - `scheduler.py`:
@@ -153,7 +181,11 @@ State tests (generation minting arrives here with `/new`):
     `item.done` through the worker's existing try/except/finally.
   - `Scheduler.submit_new(update)` mirrors `submit` without reactions.
   - Add a `start_new_session` callback to `Scheduler` (implemented by `Bridge`).
-- `state.py`: `start_new_session(chat_id)` using `_generation`.
+- `state.py`:
+  - Extend `State` with `sessions: dict[int, str]` and serialize it alongside
+    `offset` in the same atomic JSON file; parse keys back to `int` on load.
+  - Add `session_for(chat_id)`, `remember_session(chat_id, session_id)`, and
+    `start_new_session(chat_id)` using `_generation`.
 
 Do not give `/new` a reply message; keep the frontier semantics from L7.
 

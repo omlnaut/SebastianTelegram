@@ -659,15 +659,15 @@ exist yet.
   - `Update` dataclass, `TelegramError`, `Telegram` Protocol with the two
     methods.
   - `BotApiClient(token: str, base_url: str, *, client: httpx.AsyncClient |
-    None = None, timeout: float = 30.0)`. `timeout` here is the HTTP margin;
-    `get_updates` uses `timeout + margin` (or at minimum a value larger than
-    the poll timeout).
+    None = None)`. The caller supplies a client configured with an HTTP timeout
+    larger than the poll timeout; if no client is injected, build one with such
+    a timeout.
   - `_url(method)` builds `<base>/bot<token>/<method>` for
     `getUpdates`/`sendMessage`.
-  - `_call(method, *, json=?, data=?, files=?, timeout=?)`: post, parse JSON
-    if possible, check `body.get("ok")`, return `body["result"]`, raise
-    `TelegramError` otherwise. In this naive version the error text may
-    include the URL.
+  - `_call(method, *, json)`: post, parse JSON if possible, check
+    `body.get("ok")`, return `body["result"]`, raise `TelegramError`
+    otherwise. In this naive version the error text may include the URL.
+    (Form/multipart upload parameters are added in L5 with `sendDocument`.)
   - `get_updates(offset, timeout)` sends JSON `{"timeout": timeout}` plus
     `offset` only when it is not `None`; do **not** send `allowed_updates`;
     map each raw update with `_to_update`.

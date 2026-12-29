@@ -94,9 +94,9 @@ Why a wrapper instead of discipline:
   real token is greppable and auditable. The only legitimate call sites are
   building the Bot API URL and comparing configs in tests.
 
-`__slots__` also prevents accidental attribute scattering. Implement `__eq__`
-and `__hash__` if you compare `Config` objects in tests; equality compares the
-secret values, while rendering stays redacted.
+`__slots__` also prevents accidental attribute scattering. If your tests
+compare `Config` objects, implement `__eq__` and `__hash__` on `Secret` so
+equality compares the secret values while rendering stays redacted.
 
 ### Scrubbing at the boundary
 
@@ -111,7 +111,7 @@ boundary that sees them, so it must scrub before anything escapes:
 - `BotApiClient` takes a `Secret`, builds URLs via `reveal()`, and scrubs:
   - API error descriptions before raising `TelegramError`;
   - transport exception text before raising `TelegramError`;
-  - any retry/error log fields (retries come in L6).
+  - any error log fields.
 - `TelegramError`'s message is therefore safe to log or include in a reply.
 
 The logging filter is a **last line of defence**, not the primary mechanism.
@@ -232,8 +232,8 @@ config and the scrubbing do not exist yet.
   - `_read_token(path)` with existence, readability, permission, empty checks.
   - `_parse_timeout` and default path helpers using the passed env (`HOME`,
     `XDG_CONFIG_HOME`) — don't rely on `Path.home()` alone in tests.
-- `secret.py`: `REDACTED`, `Secret` (`reveal`, redacted renderers, equality),
-  `scrub`, `scrub_exception`.
+- `secret.py`: `REDACTED`, `Secret` (`reveal`, redacted renderers, plus
+  equality/hash if your tests compare `Config`s), `scrub`, `scrub_exception`.
 - `log.py`: `log_event`, `RedactTokenFilter`, `KeyValueFormatter`,
   `configure_logging(secret, *, stream=None, level=INFO)`.
 - `telegram.py`:

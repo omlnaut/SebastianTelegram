@@ -47,8 +47,9 @@ record delays without waiting.
 
 Consequences:
 
-- **Repeatable methods** (`getUpdates`, `setMessageReaction`) may be retried
-  on any transport failure.
+- **Repeatable methods** (`getUpdates`) may be retried on any transport
+  failure. (Later, when a repeatable reaction method is added, it joins this
+  set.)
 - **Non-repeatable methods** (`sendMessage`, `sendDocument`) are retried only
   in cases 1 and 2. On an unknown outcome they **fail** (raise
   `TelegramError`) rather than risk a duplicate message. A failed delivery
@@ -61,8 +62,7 @@ This is why retries live in the adapter, once: if the bridge retried
 
 - The adapter owns retry policy. The bridge does **no** retrying: a terminal
   `TelegramError` from `get_updates` is logged once as `poll_failed` and the
-  loop polls again. During backlog discard, a failed poll simply continues the
-  drain loop.
+  loop polls again.
 - A poll that dies mid-flight is retried inside the adapter; if all attempts
   fail, the next loop iteration starts a fresh poll from the saved offset. A
   network blip never restarts the service.
@@ -153,10 +153,10 @@ in `tests/test_transport_robustness.py`:
 In `tests/test_bridge.py` (some already from L4; verify shapes):
 
 - `test_a_terminal_poll_failure_is_logged_and_the_loop_keeps_polling`.
-- `test_a_failed_delivery_is_not_retried_and_leaves_the_update_unhandled` —
+- `test_a_failed_delivery_is_not_retried_and_the_loop_survives` —
   `FakeTelegram.fail_sends` raises `TelegramError`; the bridge attempts the
-  send once (no bridge-level retry); the update's failure is not turned into
-  a success (L7 adds the persisted frontier consequence).
+  send once (no bridge-level retry), logs `update_failed`, and still polls a
+  later update. (L7 adds the persisted frontier consequence.)
 - `test_transport_failure_between_turns_does_not_wedge_the_chat`.
 
 Also in `test_telegram_adapter.py`:
@@ -171,7 +171,7 @@ In `BotApiClient`:
 - Constructor options: `client`, `logger`, `sleep`, `max_attempts=5`,
   `backoff_base=0.5`, `backoff_cap=30.0`.
 - Constants: `_RETRYABLE_STATUS = {429, 500, 502, 503, 504}`,
-  `_IDEMPOTENT_METHODS = {"getUpdates", "setMessageReaction"}`,
+  `_IDEMPOTENT_METHODS = {"getUpdates"}`,
   `_NOT_DELIVERED = (httpx.ConnectError, httpx.ConnectTimeout,
   httpx.PoolTimeout)`.
 - `_call` loops attempts:
@@ -193,11 +193,11 @@ In `BotApiClient`:
 In `bridge.py`:
 
 - Remove any retry/try-loop around polls; `_poll` catches `TelegramError`,
-  logs once, returns `None`; the caller `continue`s the loop. (L7 adds the
-  backlog drain, which also continues on a terminal poll failure.)
-- Let failed `handle_update` propagate up so the frontier logic can mark the
-  update unhandled (implemented in L7; for now log `update_failed` and keep the
-  loop alive).
+  logs once, returns `None`; the caller `continue`s the loop.
+- Keep failed `handle_update` from killing the loop: catch the exception in
+  `_handle_update_safely`, log `update_failed` with the scrubbed error, and
+  keep polling. Do not report it as success; L7 uses that same distinction
+  for the persisted frontier.
 
 ## Verify
 

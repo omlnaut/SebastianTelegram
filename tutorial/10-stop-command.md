@@ -38,6 +38,8 @@ handle_update:
 
 ### `Scheduler.stop(chat_id)`
 
+`STOP_GRACE_SECONDS = 5.0` lives in `scheduler.py` and is the default `grace`.
+
 ```python
 async def stop(chat_id, grace=STOP_GRACE_SECONDS) -> bool
 ```
@@ -74,7 +76,8 @@ delivery remains. Then:
 
 - If `turn.stop_requested`: log `turn_stopped` (INFO) and return **without
   posting anything** — even if `TurnResult` looks like an abort/failure and even
-  if it carries partial text. It was an intentional stop, not an error.
+  if it carries partial text. It was an intentional stop, not an error, and the
+  update counts as handled, so the frontier advances past it.
 - Otherwise proceed to the normal failure/length/success branch from L5.
 
 Why `turn.completed = True` before delivery matters: `/stop` can arrive while
@@ -91,6 +94,16 @@ Second race: `/stop` arrives before `pi.start()` returns. `Turn.handle()` makes
 `stop()` wait for the attach; the bridge attaches the handle as soon as the
 spawn returns, or `None` on `OSError`. The stop then terminates the just-spawned
 handle (or returns cleanly after a failed spawn).
+
+### Passing the `Turn` to `_run_turn`
+
+L8's worker held a bare `Turn()` marker and called `run_message(update,
+prompt)`. Now the bridge needs to mutate that same object (`attach`,
+`stop_requested`, `completed`), so L10 changes the callback to
+`run_message(update, prompt, turn)` and `Bridge._run_turn` accepts the turn.
+
+The worker must set `self.turn` **before** calling `run_message`, so `/stop`
+can find a turn that is still spawning, and clear it in `finally`.
 
 ### The process group
 
@@ -112,6 +125,11 @@ A turn aborted by the *agent* (not via `/stop`) is still a failure branch
 branch. Don't collapse the two into one condition.
 
 ## Write these failing tests first
+
+Extend `tests/fakes.py` for the delivery race: `FakeTelegram` gains
+`send_gate` (an `asyncio.Event` that blocks `send_message` until released)
+and `send_started` (an `asyncio.Event` set when `send_message` begins). These
+let a test hold delivery in flight while sending `/stop`.
 
 In `tests/test_bridge.py`:
 
@@ -147,8 +165,7 @@ In `tests/test_bridge.py`:
 
 In `tests/test_pi_adapter.py`:
 
-- `test_terminate_kills_the_whole_process_group` (from L3).
-- `test_terminate_kills_the_turns_child_processes_not_just_pi` (from L3).
+- Keep L3's process-group termination test green; add:
 - `test_terminate_before_exit_is_a_noop_after_exit` — call `terminate` twice /
   after normal completion; no error, result unchanged (except terminated flag
   if set before exit).
@@ -159,14 +176,15 @@ In `tests/test_pi_adapter.py`:
 ## Build it
 
 - `scheduler.py`:
-  - `Turn.started_at` already exists from L8; add `stop_requested`,
-    `completed`, `_handle`, `_attached` event, `attach(handle|None)`,
-    `async handle()`.
-  - `Scheduler.stop(chat_id, grace=STOP_GRACE_SECONDS) -> bool` as above.
-  - `_ChatWorker._handle` already sets `self.turn = scheduler.begin_turn()`
-    around `run_message`; make sure it stays set until `run_message` returns
-    (so stop can find it) and clears in `finally`.
+  - `Turn` (from its L8 empty marker) gains `stop_requested`, `completed`,
+    `_handle`, `_attached` event, `attach(handle|None)`, `async handle()`.
+  - `STOP_GRACE_SECONDS = 5.0` and
+    `Scheduler.stop(chat_id, grace=STOP_GRACE_SECONDS) -> bool` as above.
+  - Change the `run_message` callback to `(update, prompt, turn)`; the worker
+    sets `self.turn = Turn()` before calling it, keeps it set until
+    `run_message` returns (so stop can find it), and clears it in `finally`.
 - `bridge.py`:
+  - `Bridge._run_turn` now accepts the `turn` argument from the scheduler.
   - `NOTHING_RUNNING = "nothing is running"`.
   - Add `command = parse_command(update.text or "")` routing in
     `handle_update`: `"stop"` is handled here out of band (before the

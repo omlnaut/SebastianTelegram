@@ -1,7 +1,7 @@
 # L4 — Bridge core & composition root
 
 **Depth:** D (ports/adapters, wiring, filtering, failure containment)
-**Reference:** `fe8708f` (#2) — `bridge.py`, `main.py`, `clock.py`; tests
+**Reference:** `fe8708f` (#2) — `bridge.py`, `main.py`; tests
 `tests/test_bridge.py`, `tests/fakes.py`
 
 ## Why this step
@@ -11,15 +11,15 @@ run one `pi` turn for an allowlisted message, reply with the final text, and
 advance the offset. Everything after this lesson fixes a weakness of this
 simple version.
 
-The bridge core owns **no I/O**. Telegram, `pi` and the clock arrive as injected
-ports, so every behaviour is observable and deterministic in tests. This lesson
+The bridge core owns **no I/O**. Telegram and `pi` arrive as injected ports, so
+every behaviour is observable and deterministic in tests. This lesson
 introduces the composition root that both production and tests use.
 
 ## Concepts in depth
 
 ### Ports and the composition root
 
-Three ports — the small `Protocol` interfaces the core depends on:
+Two ports — the small `Protocol` interfaces the core depends on:
 
 ```python
 class Telegram(Protocol):
@@ -28,10 +28,6 @@ class Telegram(Protocol):
 
 class Pi(Protocol):
     async def start(self, session_id: str, prompt: str) -> TurnHandle: ...
-
-class Clock(Protocol):
-    def now(self) -> float: ...        # wall clock: filenames, timestamps
-    def monotonic(self) -> float: ...  # durations that must not jump
 ```
 
 Why ports at all? The alternative is the bridge importing `httpx` and
@@ -39,20 +35,14 @@ Why ports at all? The alternative is the bridge importing `httpx` and
 processes, concurrency races are timing-dependent, and the core's rules
 (allowlist, filtering, answer choice) are entangled with I/O. With ports:
 
-- `BotApiClient`, `SubprocessPi`, `SystemClock` are **adapters**; `Bridge` is
-  the core.
-- Tests inject `FakeTelegram`, `FakePi`, `FakeClock` and can hold a turn open
-  with an event instead of sleeping.
+- `BotApiClient` and `SubprocessPi` are **adapters**; `Bridge` is the core.
+- Tests inject `FakeTelegram` and `FakePi` and can hold a turn open with an
+  event instead of sleeping.
 - `Protocol` is structural: fakes do not inherit anything, they just match the
   method shapes. Dataclasses give value equality for assertions.
 
-`Clock` is split into `now()` (wall time, for filenames/timestamps) and
-`monotonic()` (durations that must not jump when NTP adjusts the clock).
-`SystemClock` delegates to `time.time()` / `time.monotonic()`.
-
-`build_service(config, logger, *, telegram=None, pi=None, clock=None)` in
-`main.py` is the **single composition path**: real adapters by default, fakes
-in tests. `serve(env)` loads config, configures logging, builds and runs;
+`build_service(config, logger, *, telegram=None, pi=None)` in `main.py` is the
+**single composition path**: real adapters by default, fakes in tests. `serve(env)` loads config, configures logging, builds and runs;
 `cli()` wraps `serve()` and turns `ConfigError` into stderr + exit 1. The
 real-process test in L12 and the systemd unit both go through `cli()`, so this
 must stay the only wiring. (L7 will add the state store inside
@@ -110,8 +100,8 @@ loop:
 - Handle an update: run the turn, await the result, deliver the answer. A
   failed turn posts a notice and the next message still runs; one bad update
   must not stop the service.
-- Session id for now: `tg-<chat_id>` (persistence and generations come in L7
-  and L9).
+- Session id for now: `tg-<chat_id>` (session persistence and generations
+  come in L9).
 - Answer text: plain `send_message` with `reply_to=update.message_id`, no
   `parse_mode`.
 
@@ -136,8 +126,7 @@ errors passed through `scrub_exception`. Never log message or prompt text.
 - `turn_start`: chat, update, session.
 - `turn_spawn_failed`: chat, update, session, scrubbed error.
 - `turn_failed`: chat, update, session, exit, stop, scrubbed stderr tail.
-- `turn_done`: chat, update, session, chars, truncated (fields arrive/refine
-  in L5).
+- `turn_done`: chat, update, session, chars.
 - `poll_failed`: scrubbed error.
 
 ### Async task hygiene
@@ -165,15 +154,16 @@ In `tests/test_telegram_adapter.py`, extend the adapter coverage:
 
 In `tests/test_bridge.py`, create fakes in `tests/fakes.py`:
 
-- `FakeTelegram` — records `sent` messages (chat_id, text, reply_to),
-  documents, reactions and `offsets`; has a queue of poll responses
-  (`queue_updates`); optional `fail_polls` to raise `TelegramError`;
-  `get_updates` returns queued batches in order, otherwise yields to the event
-  loop (`await asyncio.sleep(0)`) and returns `[]`. Later lessons add gates.
+- `FakeTelegram` — records `sent` messages (chat_id, text, reply_to) and
+  `offsets`; has a queue of poll responses (`queue_updates`); optional
+  `fail_polls` to raise `TelegramError` from `get_updates`, and optional
+  `fail_sends` to raise `TelegramError` from `send_message`; `get_updates`
+  returns queued batches in order, otherwise yields to the event loop
+  (`await asyncio.sleep(0)`) and returns `[]`. Later lessons extend the fake
+  when they need documents, reactions or gates.
 - `FakePi` — records `started` turns (session_id, prompt), returns handles with
   a configurable `TurnResult`; default `TurnResult.success("ok")`. Later
   lessons add gates, hold/release, active tracking and failure injection.
-- `FakeClock` — fixed `wall` and `mono` values.
 - Helper `update(...)` building an `Update` with auto-incrementing ids.
 - Helper to run the bridge for a scenario: start `bridge.run()` as a task, feed
   poll batches, wait until sent messages appear, then cancel and await it.
@@ -211,12 +201,11 @@ not exist yet.
 
 ## Build it
 
-- `clock.py`: `Clock` Protocol, `SystemClock`.
 - `telegram.py`: extend `Update` with `from_bot: bool`; map
   `message.from.is_bot` in `_to_update`, defaulting to `False` when `from` is
   missing or malformed.
 - `bridge.py`:
-  - `Bridge(config, telegram, pi, clock, logger)`.
+  - `Bridge(config, telegram, pi, logger)`.
   - `run()` long-poll loop with an in-memory `offset`; `_poll` catches
     `TelegramError`, logs `poll_failed`, returns `None` and the loop continues.
   - `handle_update(update)` with `_is_for_us` and the simple turn flow.
@@ -224,7 +213,7 @@ not exist yet.
     text.
 - `config.py`: add allowlist parsing/validation and `frozenset[int]` field.
 - `main.py`:
-  - `build_service(config, logger, *, telegram=None, pi=None, clock=None)`.
+  - `build_service(config, logger, *, telegram=None, pi=None)`.
   - `serve(env)` loads config, configures logging, builds and runs the bridge.
   - `cli()` catches `ConfigError`, exit 1.
   - Remove the L1 echo loop.
@@ -273,5 +262,6 @@ confirm it is ignored. These are the problems L7 fixes.
 
 ## Reference
 
-`fe8708f` — `src/sebastian_telegram/{bridge,main,clock}.py`,
-`tests/test_bridge.py`, `tests/fakes.py`.
+`fe8708f` — `src/sebastian_telegram/{bridge,main}.py`,
+`tests/test_bridge.py`, `tests/fakes.py`. (The reference file also contains
+later lessons' fields; this lesson implements the subset above.)

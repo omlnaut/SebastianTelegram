@@ -96,9 +96,8 @@ Test flow:
    answer. Assert `text == ANSWER` (`The answer is _this_ and `that_.`) and
    `reply_to_message_id == 41`.
 4. `first.kill()` (SIGKILL) and wait. Record `killed_at = monotonic()`.
-5. Wait `RestartSec` seconds (read from the shipped unit in the reference, or
-   a constant 5 s until L13 adds the unit; keep the budget assertion `<= 10`
-   s).
+5. Wait 5 s (the `RestartSec` the L13 unit will ship; keep the budget
+   assertion `<= 10` s, and L13 switches this to reading the unit's value).
 6. Start process 2 against the same env/state/log file. Its persisted frontier
    exists, so it does **not** discard; still wait for it to poll past startup.
    Add message id 42. Wait for a second answer.

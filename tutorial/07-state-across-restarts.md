@@ -6,14 +6,15 @@ tests `test_state.py`, `test_bridge.py` restart section
 
 ## Why this step
 
-The walking skeleton keeps its offset and session mapping in memory. Restart
-the service and Telegram re-delivers every unconfirmed update — the user gets
-old messages answered again. The chat's session name must survive a restart
-too (and once `/new` exists in L9, the chosen generation must persist).
+The walking skeleton keeps its offset in memory. Restart the service and
+Telegram re-delivers every unconfirmed update — the user gets old messages
+answered again.
 
 At the same time, "confirmed" must not mean "received": if handling an update
 fails (turn failure, delivery failure), a restart must re-deliver it instead of
-losing it forever. That distinction is the **frontier**.
+losing it forever. That distinction is the **frontier**. (Session names are
+still the deterministic `tg-<chat_id>` in this lesson; L9 adds persisted
+sessions when `/new` makes the chosen session vary.)
 
 ## Concepts
 
@@ -45,17 +46,13 @@ One small JSON file (default `<STATE_DIR>/state.json`, configurable via
 
 ```json
 {
-  "offset": 42,
-  "sessions": {
-    "7": "tg-7",
-    "-100123": "tg--100123"
-  }
+  "offset": 42
 }
 ```
 
-- `offset`: the persisted frontier (int or null).
-- `sessions`: chat id (string key in JSON) → session id. Missing means the
-  default `tg-<chat_id>` (works for negative chat IDs too: `tg--100123`).
+- `offset`: the persisted frontier (int or null). This is the only thing that
+  needs to survive a restart in this lesson. L9 adds a `sessions` mapping when
+  `/new` makes the session id non-deterministic.
 
 ### Atomic writes
 
@@ -70,20 +67,18 @@ A crash mid-write must not corrupt the state:
 
 The state file is private (`0600`); the state directory is `0700`.
 `StateStore` methods in this lesson: `load()`, `save(state)`, `offset()`,
-`set_offset()`, `session_for(chat_id)`, `remember_session()`, `persist()`.
-(`start_new_session` arrives in L9 with `/new`.)
+`set_offset()`, `persist()`.
 
 ### Recovery from a bad state file
 
 On `load()`:
 
-- Missing file → fresh state (`offset=None`, no sessions), logged
+- Missing file → fresh state (`offset=None`), logged
   `event=state_reinitialised reason=missing` at WARNING.
 - Unreadable/corrupt (bad JSON, wrong types, truncated) → same fresh state
   with reason `unreadable`/`corrupt`. Never fatal.
 - A leftover `.state-*.tmp` file from a crash is ignored.
-- Validate shape: `offset` only if it is an int; sessions mapping keys parsed
-  as ints, values as strings.
+- Validate shape: accept `offset` only if it is an int, otherwise `None`.
 
 Bridge loads state eagerly at construction so a missing/corrupt file is logged
 at startup.
@@ -122,7 +117,8 @@ On startup (`run()`):
 - If null (first ever start): drain and discard the backlog with zero-timeout
   polls until empty, set the frontier to the max update id + 1, persist it.
   (So a fresh install answers no old messages, and a restart with state does
-  not discard anything.)
+  not discard anything.) A failed zero-timeout poll is logged as `poll_failed`
+  and the drain retries with the same runtime offset.
 - Reset `_unhandled` and `_runtime_offset` to the frontier.
 
 Subtlety: a batch's updates all get the same dispatch time, but the frontier
@@ -135,17 +131,6 @@ so there is no way to confirm 11 without also confirming 10. Note this
 trade-off in your own words. With one worker per chat, the common case is a
 failed update with no later successful sibling, so the frontier simply sits at
 that update's id.
-
-### Session mapping
-
-- `session_for(chat_id)`: persisted value or default `tg-<chat_id>` (note the
-  double dash for negative chat IDs: chat `-100123` → `tg--100123`).
-- `remember_session(chat_id, session_id)`: stores the chosen id in state.
-- `Bridge._run_turn` calls `remember_session(chat_id, session_for(chat_id))`
-  and persists before spawning, so the session used is recorded even before
-  the turn completes.
-- Generation increments (`tg-<chat>-1`, `-2`, ...) are introduced in L9 with
-  `/new`; this lesson only needs the mapping to survive a restart.
 
 ## Write these failing tests first
 
@@ -164,30 +149,20 @@ lessons — they did not need it yet):
 
 `tests/test_state.py`:
 
-- `test_missing_state_file_is_a_fresh_state` — `offset() is None`, session
-  default.
+- `test_missing_state_file_is_a_fresh_state` — `offset() is None`.
 - `test_missing_state_file_is_logged_and_starts_clean` — WARNING
   `state_reinitialised reason=missing`.
-- `test_state_round_trips_offset_and_sessions` — save then reload in a new
-  `StateStore` gives the same int-keyed sessions and offset.
+- `test_state_round_trips_offset` — save then reload in a new `StateStore`
+  gives the same offset.
 - `test_corrupt_state_file_is_reinitialised_not_fatal` — write `not json` (and
   valid JSON with wrong shape/truncated) → fresh state, logged reason
   `corrupt`.
 - `test_a_truncated_state_file_starts_cleanly_with_a_log`.
 - `test_a_leftover_half_written_temp_file_does_not_stop_startup`.
-- `test_session_id_defaults_to_the_chat_id_and_keeps_the_sign` — chat `-7`
-  default is `tg--7`.
-- `test_a_persisted_session_wins_over_the_default`.
 - `test_state_file_mode_is_private` — saved file is `0600`, directory `0700`.
 
 `tests/test_bridge.py`:
 
-- `test_restarting_between_messages_resumes_the_same_session` — bridge 1 on a
-  temp state answers message 1 with `tg-7`; bridge 2 (new objects, same state
-  path) answers message 2 with `tg-7`.
-- `test_a_persisted_session_is_used_after_a_restart` — pre-write state with
-  `sessions={"7": "tg-7-custom"}`; next message uses `tg-7-custom`. (The
-  generation format is L9's job; the state file only stores a string.)
 - `test_handled_updates_advance_the_persisted_frontier_across_a_restart` —
   after handling updates 1–2, state offset is 3; a new bridge polls with
   offset 3 and does not discard the backlog.
@@ -214,9 +189,9 @@ lessons — they did not need it yet):
 ## Build it
 
 - `config.py`: add `state_path: Path` with the validation above.
-- `state.py`: `State` dataclass (`offset: int | None`, `sessions: dict[int,
-  str]`), `StateStore(path, logger=None)` with the methods above, atomic
-  `save`, recovery warnings via `log_event`. Do not add generation minting yet.
+- `state.py`: `State` dataclass (`offset: int | None`), `StateStore(path,
+  logger=None)` with the methods above, atomic `save`, recovery warnings via
+  `log_event`. Do not add sessions or generation minting yet.
 - `bridge.py`:
   - Constructor takes `state: StateStore`, calls `state.load()` eagerly.
   - Track `_frontier`, `_unhandled`, `_runtime_offset`.
@@ -242,7 +217,7 @@ lessons — they did not need it yet):
 Run the service with a real state path. Send a message, get an answer, then
 Ctrl-C and restart. Check `state.json`: offset advanced past the update, mode
 `600`; after restart, no old message is re-answered. Send a new message and
-confirm it continues the same session (`tg-<chat>` in logs).
+confirm it is answered.
 
 Corrupt the state intentionally (`echo garbage > state.json`) and start again:
 logs show `state_reinitialised reason=corrupt`, the service runs, and on this
@@ -250,7 +225,6 @@ restart the backlog is drained and discarded (fresh state means first start).
 
 ## If you get stuck
 
-- `json` object keys become strings: convert chat IDs back to int on load.
 - `os.replace` fails across filesystems: `mkstemp` must use the state file's own
   parent directory, not the system temp dir.
 - Frontier test flakiness: await the send/answer before asserting the state

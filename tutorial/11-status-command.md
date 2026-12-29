@@ -38,12 +38,19 @@ chars and no `\n`.
 
 ### Where elapsed time comes from
 
-`Turn.started_at` is stamped with `clock.monotonic()` in
-`Scheduler.begin_turn()` (when the worker starts the item, not when the update
-arrived). Elapsed = `max(0, clock.monotonic() - started_at)`; `int()` truncates.
-Because the clock is the injected port, tests advance a `FakeClock.mono`
-instead of sleeping. Monotonic time cannot jump when NTP adjusts the wall
-clock.
+`/status` is the first thing that needs durations. Extend L5's `Clock` port
+with `monotonic() -> float` (`SystemClock` delegates to `time.monotonic()`).
+Wall time from `now()` is for filenames; elapsed durations must not jump when
+NTP adjusts the clock.
+
+L8's empty `Turn` marker gains `started_at: float | None`. `Scheduler` now
+takes the injected `clock`, and `begin_turn()` (called by the worker when it
+starts the item, not when the update arrived) creates
+`Turn(started_at=clock.monotonic())`.
+
+Elapsed = `max(0, clock.monotonic() - started_at)`; `int()` truncates. Because
+the clock is the injected port, tests advance a `FakeClock.mono` instead of
+sleeping.
 
 `session_id` comes from the state store (`session_for(chat_id)`), so it reflects
 the current generation (`tg-7-2` after `/new`). `/status` does **not** mint or
@@ -97,6 +104,9 @@ handle_update:
 
 ## Write these failing tests first
 
+Extend `FakeClock` from L5 with a controllable `mono` value (e.g. default
+`0.0`) returned by `monotonic()` so elapsed-time tests do not sleep.
+
 Unit test for the pure line (optional but nice):
 
 - `test_status_line_formats_idle_and_running` — idle with session `tg-7-2` →
@@ -136,12 +146,15 @@ Bridge tests:
 
 ## Build it
 
+- `clock.py`: add `monotonic()` to the `Clock` Protocol and `SystemClock`.
 - `scheduler.py`:
   - `ChatStatus` dataclass (frozen).
   - `Scheduler.status(chat_id)` reading `_workers` without awaiting.
   - Add `_ChatWorker.waiting_messages`: incremented in `put` only for
     `QueuedMessage`, decremented when the worker pops a message.
-  - `begin_turn()` stamps `Turn(started_at=self._clock.monotonic())`.
+  - `Turn` gains `started_at: float | None`; `Scheduler` takes the injected
+    `clock`; `begin_turn()` returns `Turn(started_at=clock.monotonic())` and
+    the worker uses it instead of constructing `Turn()` directly.
 - `bridge.py`:
   - `status_line(status, session_id, clock)` helper.
   - In `handle_update`, route `"status"` to `_handle_status(update)` before the
@@ -150,6 +163,7 @@ Bridge tests:
     `state.session_for(chat_id)`; log `status_requested`; send the formatted
     line with `reply_to=update.message_id`. No parse_mode (port handles plain
     text).
+  - Pass `clock` to `Scheduler` when constructing it.
 - No new state fields, no async waiting on the worker.
 
 ## Verify

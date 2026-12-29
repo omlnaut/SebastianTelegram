@@ -102,7 +102,9 @@ Stdout is JSONL. The events that matter:
   can fill the pipe buffer and deadlock the child. The reference reads stdout
   line by line and stderr in chunks in separate tasks.
 - Keep only the **tail** of stderr (reference: last 8 000 characters) and
-  scrub the token out of it. That tail becomes the failure notice text.
+  scrub the token out of it. That tail becomes the failure notice text. That
+  is the only scrubbing here: the final answer text is the model's content
+  and is delivered unmodified (scrubbing it would corrupt legitimate output).
 - **Termination**: signal the whole process group, not just the child —
   `os.killpg(process_group, signal.SIGTERM)`, wait up to a grace (5 s in the
   scheduler), then `os.killpg(process_group, signal.SIGKILL)` and reap. A tool
@@ -132,11 +134,17 @@ class Pi(Protocol):
     async def start(self, session_id: str, prompt: str) -> TurnHandle: ...
 ```
 
+`TurnResult.success(text)` is a convenience constructor for a normal
+successful turn (`stop_reason="stop"`, `aborted=False`, `exit_code=0`,
+`error_summary=""`) — the default result in fakes and tests.
+
 `SubprocessPi` takes `pi_bin`, `cwd`, optional `secret` and optional extra env
 (map merged over `os.environ`; this is how tests inject `FAKE_PI_*`). `start`
 returns immediately with a handle; `result()` resolves once the process exits
-and both pipe readers finish. `terminate()` is a no-op if the process has
-already exited.
+and both pipe readers finish. `result()` awaits a shared future under
+`asyncio.shield`: several callers can await the same result, and cancelling
+one waiter (or a `wait_for` timeout) must not cancel the result computation
+for the others. `terminate()` is a no-op if the process has already exited.
 
 `aborted` in the result is true when `terminate()` was called, or the agent
 reported `aborted`, or `stopReason == "aborted"`. A terminated run with no
@@ -202,8 +210,6 @@ Tests (`tests/test_pi_adapter.py`):
 - `test_terminate_kills_the_whole_process_group` — long sleep + child process;
   call `terminate(grace=0.5)`; assert child pid is dead, `result()` resolves
   promptly, `aborted` true.
-- `test_terminate_kills_the_turns_child_processes_not_just_pi` — same, focused
-  on the grandchild surviving `pi`'s own exit if only the child were signalled.
 
 ## Build it
 
@@ -213,12 +219,12 @@ Tests (`tests/test_pi_adapter.py`):
   Add tests in `tests/test_config.py` for their defaults and overrides. This is
   the incremental config rule from L2: a field arrives with the feature that
   consumes it.
-- `pi.py`: `TurnResult` (with a `success(text)` helper), `TurnHandle`, `Pi`,
+- `pi.py`: `TurnResult` (with the `success(text)` helper), `TurnHandle`, `Pi`,
   `SubprocessPi`, `SubprocessTurn`.
-- `SubprocessPi.argv(session_id, prompt)` exposed for easy checking.
 - `SubprocessTurn` owns three tasks: stdout reader, stderr reader, waiter.
   The waiter awaits process exit, then both readers, then resolves one future.
-  `result()` is shielded so a caller can't cancel the shared future.
+  `result()` awaits that future under `asyncio.shield` so a caller cannot
+  cancel the shared result for other waiters.
 - Do not scrub the final answer text; only stderr is scrubbed. The answer can
   legitimately contain anything the model wrote.
 - `terminate()` must be idempotent and safe after exit.
