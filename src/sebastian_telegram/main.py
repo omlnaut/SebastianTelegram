@@ -1,2 +1,2 @@
 def cli():
-	print("testi")
+    print("testi")
