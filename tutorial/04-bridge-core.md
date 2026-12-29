@@ -60,6 +60,12 @@ must stay the only wiring. (L7 will add the state store inside
 
 ### Update filtering
 
+Filtering needs one piece of information the L1 port model did not carry: who
+sent the message. Extend `Update` with `from_bot: bool` now, mapped from
+`raw["message"]["from"]["is_bot"]` and defaulting to `False` when
+`raw["message"]` has no `from` (some message types omit it). In L1 nothing
+acted on the sender, so the field was left out; now the rule below needs it.
+
 Ignore silently when:
 
 - `chat_id` is missing, or not in the allowlist;
@@ -150,6 +156,13 @@ First extend `tests/test_config.py`:
 - `test_allowlist_rejects_empty_entries_and_non_integers` — `"42,,43"`,
   `"42,nope"`.
 
+In `tests/test_telegram_adapter.py`, extend the adapter coverage:
+
+- `test_update_model_maps_from_bot_with_default_false` — record a real
+  bot-sender payload and a payload without `message.from`; `_to_update` maps
+  `raw["message"]["from"]["is_bot"]` to `from_bot`, defaulting to `False` and
+  never crashing.
+
 In `tests/test_bridge.py`, create fakes in `tests/fakes.py`:
 
 - `FakeTelegram` — records `sent` messages (chat_id, text, reply_to),
@@ -199,6 +212,9 @@ not exist yet.
 ## Build it
 
 - `clock.py`: `Clock` Protocol, `SystemClock`.
+- `telegram.py`: extend `Update` with `from_bot: bool`; map
+  `message.from.is_bot` in `_to_update`, defaulting to `False` when `from` is
+  missing or malformed.
 - `bridge.py`:
   - `Bridge(config, telegram, pi, clock, logger)`.
   - `run()` long-poll loop with an in-memory `offset`; `_poll` catches

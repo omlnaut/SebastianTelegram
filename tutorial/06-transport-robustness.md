@@ -3,7 +3,8 @@
 **Depth:** D (reliability/security)
 **Reference:** `92c9064` (#3), fix in `b46af86` — `telegram.py`, `bridge.py`;
 tests `test_transport_robustness.py`, `test_telegram_adapter.py`,
-`tests/fake_bot_api.py`
+`tests/fake_bot_api.py` (the reference used a local HTTP server; this tutorial
+keeps the `httpx.MockTransport` fake from L1 until L12 needs real sockets)
 
 ## Why this step
 
@@ -76,20 +77,51 @@ This is why retries live in the adapter, once: if the bridge retried
 
 ## Write these failing tests first
 
-Extend the local `tests/fake_bot_api.py` you created in L1: same HTTP/1.1
-server on an ephemeral port, one request per connection, now with scripted
-replies per method. Concretely:
+Keep the `httpx.MockTransport` handlers from L1 inline in the tests; no
+server is needed. The retry tests just need a handler that replays a scripted
+sequence of outcomes and records every request. A small local helper in
+`tests/test_transport_robustness.py` is enough:
 
-- `FakeBotApi` bound to `127.0.0.1:0`, exposing `base_url`;
-- per-method queues of scripted responses: status, JSON body, headers, or a
-  sentinel meaning "accept the connection, then close without writing"
-  (dropped connection mid-request);
-- records each request (method, parsed body, raw bytes);
-- when a script is exhausted, answers successfully (e.g. `ok: true, result:
-  []` for `getUpdates`, `ok: true` otherwise).
+```python
+from collections import deque
+import httpx
 
-Point `BotApiClient` at `bot_api.base_url` with a `RecordingSleeper` so no test
-actually waits. Tests in `tests/test_transport_robustness.py`:
+# Each outcome is an httpx.Response, an httpx exception to raise, or a
+# callable taking the request (for URL-bearing exceptions).
+def scripted_handler(outcomes, seen):
+    pending = deque(outcomes)
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if pending:
+            outcome = pending.popleft()
+        else:
+            method = request.url.path.rsplit("/", 1)[-1]
+            result = [] if method == "getUpdates" else True
+            outcome = httpx.Response(200, json={"ok": True, "result": result})
+        if isinstance(outcome, Exception):
+            raise outcome
+        if callable(outcome):
+            return outcome(request)
+        return outcome
+    return handler
+```
+
+- `seen` is the list of `httpx.Request`s; assert count, URL path, and
+  `json.loads(request.content)` (body/headers).
+- When a script is exhausted the handler answers successfully, mirroring L1.
+- A dropped connection mid-poll is a handler raising
+  `httpx.RemoteProtocolError` or `httpx.ReadTimeout`; a pre-connection
+  failure is `httpx.ConnectError`. The callable form lets the exception carry
+  the request:
+
+  ```python
+  def read_timeout(request: httpx.Request) -> httpx.Response:
+      raise httpx.ReadTimeout("timed out", request=request)
+  ```
+
+Wire `BotApiClient` with an `httpx.AsyncClient(transport=httpx.MockTransport(...))`
+and a `RecordingSleeper` so no test actually waits. Tests
+in `tests/test_transport_robustness.py`:
 
 - `test_a_500_twice_then_200_sends_exactly_one_message_and_logs_the_retries`
   — script two 500s then 200; call `send_message`; assert one successful
@@ -100,21 +132,21 @@ actually waits. Tests in `tests/test_transport_robustness.py`:
   with `3.0`, then next backoff if more attempts.
 - `test_a_429_without_body_retry_after_uses_the_retry_after_header` — header
   fallback.
-- `test_a_connection_reset_mid_poll_resumes_polling` — script a "reset after
-  accept" response for `getUpdates`, then valid updates; the client retries and
-  returns the updates; offsets are preserved.
+- `test_a_connection_reset_mid_poll_resumes_polling` — script a handler that
+  raises `httpx.RemoteProtocolError` for `getUpdates`, then valid updates; the
+  client retries and returns the updates; offsets are preserved.
 - `test_an_ambiguous_failure_never_sends_the_same_message_twice` — script a
-  read-timeout-like failure after the server accepted the request (or a
-  connection close after bytes were received); `send_message` raises
-  `TelegramError` and the server saw one request, not two.
+  callable that raises `httpx.ReadTimeout("...", request=request)` for
+  `sendMessage` (request reached the server, response never arrived);
+  `send_message` raises `TelegramError` and the fake saw one request, not two.
 - `test_a_connect_error_before_reaching_the_server_is_retried_for_send_message`
-  — unreachable port / ConnectError: retried up to attempts (proves case 1 is
-  distinguishable from case 3).
+  — script `httpx.ConnectError` for `sendMessage`: retried up to attempts
+  (proves case 1 is distinguishable from case 3).
 - `test_giving_up_on_a_server_error_still_names_no_token` — five 500s; raised
   `TelegramError` mentions method and attempts, no token.
 - `test_an_error_whose_message_embeds_the_request_url_is_logged_scrubbed` — a
-  transport exception whose text includes the full URL: retry logs / raised
-  error contain no token.
+  callable that raises an exception whose text includes `str(request.url)`:
+  retry logs / raised error contain no token.
 - `test_every_call_is_retried_at_most_five_times` — a 500-only script gets 5
   requests.
 
@@ -172,13 +204,15 @@ In `bridge.py`:
 ### Automated
 
 `pytest tests/test_transport_robustness.py tests/test_telegram_adapter.py` green.
-Use the real local HTTP server, not mocked `httpx` internals, so retry sequences
-are observed at the socket level.
+`MockTransport` runs the complete `BotApiClient` call/retry loop and delivers
+the exact `httpx` exception classes; the only thing it does not exercise is a
+real socket, which the real-process test in L12 covers.
 
 ### Manual / log check
 
-Run the service against your local fake Bot API scripted to return 500 once then
-200, with a token you know, and inspect stderr:
+Use a throwaway script that builds `BotApiClient` with a `MockTransport`
+handler returning a 500 once then 200, with a token you know, and inspect
+stderr:
 
 - `event=http_retry method=sendMessage attempt=1 ...`
 - no token in any line.
@@ -192,8 +226,14 @@ resume without restart.
 
 - `httpx.ReadTimeout` is a `TransportError` but **not** in `_NOT_DELIVERED`;
   that is the distinction that stops duplicate sends.
-- The fake server must set `Connection: close` / close after one request so the
-  client observes a clean request boundary.
+- Script the same `httpx` exception subclasses production sees:
+  `httpx.ConnectError` is in `_NOT_DELIVERED`;
+  `httpx.ReadTimeout`/`httpx.RemoteProtocolError` are not. Raising a plain
+  `TimeoutError` or `Exception` from the handler bypasses the classification.
+- To make an exception whose text contains the token-bearing URL, script a
+  callable that raises `httpx.ReadTimeout("...", request=request)` (or embeds
+  `str(request.url)` in the message); a plain exception instance has no
+  request attached.
 - For 429 tests, remember `sleep` is injected: pass a recorder and assert
   recorded delays instead of sleeping.
 - If the poll loop starts a new poll before the adapter gives up, check you
@@ -204,4 +244,5 @@ resume without restart.
 `92c9064` — `src/sebastian_telegram/{telegram,bridge,main}.py`,
 `tests/fake_bot_api.py`, `tests/test_transport_robustness.py`,
 `tests/fakes.py` (`RecordingSleeper`). `b46af86` clarifies retry ownership and
-removes `allowed_updates`.
+removes `allowed_updates`. The reference fake is a real local HTTP server; the
+contract above is the same but simulated through `httpx.MockTransport`.

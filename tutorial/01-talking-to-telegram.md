@@ -95,29 +95,32 @@ a shape like:
 }
 ```
 
-Extract what the bridge needs and print it:
+Extract the values this lesson's echo slice will use and print them:
 
 ```python
 for raw in updates["result"]:
     msg = raw.get("message") or {}
     print(raw["update_id"], msg.get("chat", {}).get("id"),
-          msg.get("message_id"), (msg.get("from") or {}).get("is_bot"),
-          msg.get("text"))
+          msg.get("message_id"), msg.get("text"))
 ```
 
-Notice which paths hold the values:
+Notice which paths hold the values, and what the echo slice will do with each:
 
-| Bridge field | Raw Bot API path |
-|---|---|
-| `update_id` | `raw["update_id"]` |
-| `chat_id` | `raw["message"]["chat"]["id"]` |
-| `message_id` | `raw["message"]["message_id"]` |
-| `from_bot` | `raw["message"]["from"]["is_bot"]` (default `false`) |
-| `text` | `raw["message"]["text"]` — only present on text messages |
+| Bridge field | Raw Bot API path | Used in this lesson to |
+|---|---|---|
+| `update_id` | `raw["update_id"]` | advance the `getUpdates` offset past this update |
+| `chat_id` | `raw["message"]["chat"]["id"]` | address the `sendMessage` echo |
+| `message_id` | `raw["message"]["message_id"]` | thread the echo as a reply to this message |
+| `text` | `raw["message"]["text"]` — only present on text messages | decide whether there is anything to echo, and what |
 
-Also send a photo, a sticker and a bot message if you can: they have no
-`text`, and a non-message update (such as `edited_message`) has no `message`
-at all. Your mapping must not crash on those.
+The raw update contains many more fields (for example
+`raw["message"]["from"]["is_bot"]`), but this slice does not act on them, so
+they are not part of the port model yet. Lesson 4 adds `from_bot` when it
+introduces bot-sender filtering.
+
+Also send a photo or a sticker if you can: it has no `text`, and a
+non-message update (such as `edited_message`) has no `message` at all. Your
+mapping must not crash on those.
 
 Confirm the update by calling again with the next offset:
 
@@ -199,8 +202,8 @@ or:
   `response.status_code` and the envelope yourself.
 - For rate limits, Telegram may include `parameters.retry_after`; retry
   handling is Lesson 6, not this one.
-- `base_url` must be configurable (`SEBASTIAN_TELEGRAM_API_BASE_URL`) so tests
-  can point the adapter at a local fake server instead of Telegram.
+- `base_url` must be configurable (`SEBASTIAN_TELEGRAM_API_BASE_URL`) so the
+  adapter is not hard-wired to Telegram and tests can point it somewhere else.
 
 The token being in the URL has consequences that shape the whole project:
 
@@ -273,8 +276,8 @@ Important edge cases:
 - A batch can be empty: `{"ok": true, "result": []}`.
 - `message.text` is absent for photos, stickers, documents, captions, joins
   and other non-text messages. Captions are not `text`.
-- `message.from` may be missing for some message types; default `from_bot` to
-  `false`.
+- `message.from` may be missing for some message types. This lesson does not
+  read it; Lesson 4 adds a default-false `from_bot` mapping for filtering.
 - A non-message update has no `message` key. Keep its `update_id` (so the
   offset can advance past it) and treat the rest as empty.
 - Chat IDs are negative for groups and supergroups.
@@ -331,26 +334,40 @@ class Telegram(Protocol):
     async def send_message(self, chat_id: int, text: str, reply_to: int | None = None) -> None: ...
 ```
 
-Keep only the fields the bridge needs:
+Before deciding the shape of `Update`, state what the current slice actually
+does: for each update, if it has a chat and text, echo the text back to that
+chat as a reply to that message, and advance the offset past the update. Every
+field in the port model exists for one of those jobs:
 
 ```python
 @dataclass(frozen=True)
 class Update:
-    update_id: int
-    chat_id: int | None
-    message_id: int | None
-    from_bot: bool
-    text: str | None
+    update_id: int          # advance the getUpdates offset past this update
+    chat_id: int | None     # target of sendMessage
+    message_id: int | None  # reply_to_message_id on the echo
+    text: str | None        # what to echo; None means nothing to echo
 ```
+
+Nothing else from the raw payload is carried yet. The real `message.from.is_bot`
+field is a concrete example: this slice does not filter bot senders, so
+mapping it now would leave a field with no job and no explanation. Lesson 4
+extends this dataclass with `from_bot` when filtering needs it. The port model
+grows with the slice that needs the field; it is not a partial copy of
+Telegram's schema.
+
+Why a dataclass in the adapter rather than passing raw dicts into the core?
+The core then sees only the values it acts on, and the raw JSON paths are
+confined to one mapping function in the adapter. Why not use a strict-typed
+Telegram client library? Those libraries parse the whole update into fuller
+models and can fail an entire batch on one missing required field; this adapter
+deliberately maps only the fields the lesson uses and must not crash on
+photos, non-message updates or malformed payloads.
 
 Mapping from a raw update: take `raw["message"]` (non-message updates become
 mostly-empty `Update`s that still carry `update_id`); then
-`chat_id = message["chat"]["id"]`, `message_id = message["message_id"]`,
-`from_bot = message["from"]["is_bot"]`, and `text` only when it is a string
-(photos/captions give `None`). Missing or malformed fields must not crash the
-poll loop. The strict-typed Telegram libraries parse the whole update into
-their fuller models and can fail the entire batch on one missing required
-field; this adapter deliberately maps only the five fields it needs.
+`chat_id = message["chat"]["id"]`, `message_id = message["message_id"]`, and
+`text` only when it is a string (photos/captions give `None`). Missing or
+malformed fields must not crash the poll loop.
 
 `BotApiClient` owns HTTP, URL construction, JSON handling and error shaping.
 Its token is still a plain `str` in this lesson, and its error messages
@@ -500,51 +517,138 @@ First add the dependencies this lesson actually needs:
   `asyncio_default_fixture_loop_scope = "function"`
 - `pip install -e '.[dev]'` again.
 
-Build a minimal `tests/fake_bot_api.py`: a local HTTP/1.1 server on an
-ephemeral port (`127.0.0.1:0`), one request per connection, with:
+### Testing without a server
 
-- `base_url` exposing `http://127.0.0.1:<port>`;
-- a queue of updates returned by `getUpdates`;
-- recorded requests (method, path, parsed JSON body);
-- `sendMessage` recording the parsed body and replying `{"ok": true,
-  "result": true}`;
-- a way to return a deliberately malformed/non-JSON response or an
-  `{ok: false, description: ...}` error for the error tests.
+Do **not** build a fake HTTP server for this lesson. It is a lot of code
+(sockets, HTTP framing, `Content-Length`, connection close) and it still only
+proves what your own handler returns. Test at two smaller seams instead:
 
-The fake should parse and record the JSON body regardless of whether the
-adapter sends JSON or form encoding, and should answer immediately even when
-the request says `timeout` — otherwise the tests will wait 30 seconds for the
-fake's long poll to expire. Send `Content-Length` and `Connection: close` so a
-simple one-request-per-connection server cannot hang.
+- **HTTP boundary:** the built-in `httpx.MockTransport`. `BotApiClient` takes
+  an injected `httpx.AsyncClient`; `MockTransport(handler)` hands the handler
+  the fully built `httpx.Request` (URL, method, body) and expects an
+  `httpx.Response`. No socket is opened, and `httpx` does the real work of
+  building the request and parsing responses in both sync and async tests.
+- **Loop boundary:** a tiny in-memory `FakeTelegram` implementing the
+  `Telegram` Protocol. The echo loop only calls `get_updates` and
+  `send_message`, so it does not need HTTP at all to be tested.
 
-You will extend this same server with scripted failures in Lesson 6. Tests in
-`tests/test_telegram_adapter.py`:
+Drift risk is the real worry: inventing Telegram JSON by hand is how a fake
+ends up accepting shapes the real API never sends. Capture raw payloads from
+your notebook (`scratch/explore_telegram_api.ipynb` already contains real
+`getMe`, `getUpdates` and `sendMessage` responses) and put them in test
+constants/fixtures. Paste real shapes (text message, photo, `edited_message`)
+rather than composing them from memory; only trim fields the adapter ignores,
+and trim them all the same way.
 
-- `test_get_updates_maps_messages_to_the_minimal_update_model` — message
-  fields; also non-message update, bot sender, photo message (`text=None`),
-  and missing fields must not crash. Assert the mapping against the exact raw
-  JSON paths shown above.
+There is no `fake_bot_api.py` module to build. A `MockTransport` handler is
+just a function `(httpx.Request) -> httpx.Response`, so write it inline in the
+test (or share a tiny fixture in the test file if several tests repeat it).
+For example, recording requests and returning an empty update batch:
+
+```python
+import json
+
+import httpx
+from sebastian_telegram.telegram import BotApiClient
+
+
+def recording_handler(seen: list[httpx.Request]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"ok": True, "result": []})
+    return handler
+```
+
+Then in the test:
+
+```python
+async def test_get_updates_sends_offset_and_timeout():
+    seen: list[httpx.Request] = []
+    transport = httpx.MockTransport(recording_handler(seen))
+    async with httpx.AsyncClient(transport=transport) as http:
+        client = BotApiClient("TEST:TOKEN", "http://fake.telegram", client=http)
+        await client.get_updates(offset=5, timeout=30)
+
+    request = seen[0]
+    assert request.url.path == "/botTEST:TOKEN/getUpdates"
+    assert json.loads(request.content) == {"offset": 5, "timeout": 30}
+```
+
+Inspect requests with `request.url.path` and `json.loads(request.content)`.
+`httpx` has already encoded the JSON body, so this pins that the adapter really
+sent JSON rather than form data. `MockTransport` accepts a sync handler even
+when the client is `httpx.AsyncClient`.
+
+The error tests are the same shape with a different handler body:
+
+```python
+# ok: false envelope
+def api_error_handler(request):
+    return httpx.Response(400, json={
+        "ok": False, "error_code": 400,
+        "description": "Bad Request: chat not found",
+    })
+
+# non-JSON gateway page
+def html_error_handler(request):
+    return httpx.Response(
+        502,
+        content=b"<html>bad gateway</html>",
+        headers={"content-type": "text/html"},
+    )
+
+# transport error; attach the request when the error text should contain the URL
+def connect_error_handler(request):
+    raise httpx.ConnectError("connection refused", request=request)
+```
+
+MockTransport handlers return canned responses — they do not need to know
+Telegram's offset semantics. The `getUpdates` mapping tests feed recorded raw
+payloads straight into `_to_update`; the request tests only assert what the
+client sent. If you want to test the loop's `getUpdates` plus `send_message`
+interplay over HTTP, script the handler's responses in a list; but the loop
+test below uses `FakeTelegram` and avoids HTTP entirely.
+
+For the loop test, put a `FakeTelegram` next to it (`tests/fakes.py` or the
+test module): it implements the same two-method Protocol, records every
+`get_updates(offset, timeout)` call, records `send_message(chat_id, text,
+reply_to)`, and returns scripted batches. Make `get_updates` yield to the
+event loop (`await asyncio.sleep(0)`) and return `[]` once batches are
+exhausted, so the test can cancel the loop after the expected reply without it
+spinning. To make this injectable, put the loop in a function taking a
+`Telegram`, e.g. `async def run_echo_loop(telegram: Telegram, poll_timeout:
+int) -> None`, and let `cli()` wire the real `BotApiClient`. Tests in
+`tests/test_telegram_adapter.py` (and `tests/test_echo_loop.py` if you prefer):
+
+- `test_get_updates_maps_messages_to_the_minimal_update_model` — feed recorded
+  raw payloads (copied from your notebook) to `_to_update`: message fields;
+  also non-message update, photo message (`text=None`), and missing fields
+  must not crash. Assert only the four mapped fields (`update_id`, `chat_id`,
+  `message_id`, `text`) against the exact raw JSON paths shown above. No HTTP
+  needed.
 - `test_get_updates_sends_offset_and_timeout` — request path ends with
-  `/bot<token>/getUpdates`; JSON body contains `timeout` and, when given,
-  `offset`; `allowed_updates` is absent. When `offset=None`, assert the body
-  has no `offset` key (or whatever convention you choose and pin it).
-- `test_send_message_is_plain_text_and_replies_to_the_trigger` — JSON has
-  `chat_id`, `text`, optional `reply_to_message_id`, and no `parse_mode`.
-- `test_a_failed_call_raises_telegram_error_with_the_api_description` — an
-  `ok: false` response with `description` becomes a `TelegramError` containing
-  that description.
-- `test_a_non_json_response_is_reported_without_crashing` — a raw HTML/empty
-  body raises a `TelegramError` mentioning the method/status instead of a
-  `JSONDecodeError`.
-- `test_a_transport_failure_reports_the_request_context` — a connection error
-  becomes a `TelegramError` that mentions the method (and, in this naive
-  version, still includes the URL/token — you will flip this assertion in
-  Lesson 2).
-- `test_the_echo_loop_replies_to_a_message_and_advances_the_offset` — run the
-  minimal listener against the fake server: one inbound message produces one
+  `/botTEST:TOKEN/getUpdates`; `json.loads(request.content)` contains
+  `timeout` and, when given, `offset`; `allowed_updates` is absent. When
+  `offset=None`, assert the body has no `offset` key (or whatever convention
+  you choose and pin it).
+- `test_send_message_is_plain_text_and_replies_to_the_trigger` — request body
+  has `chat_id`, `text`, optional `reply_to_message_id`, and no `parse_mode`.
+- `test_a_failed_call_raises_telegram_error_with_the_api_description` — script
+  an `ok: false` response with `description`; it becomes a `TelegramError`
+  containing that description.
+- `test_a_non_json_response_is_reported_without_crashing` — script the HTML
+  502 body; a `TelegramError` mentioning the method/status is raised instead
+  of a `JSONDecodeError`.
+- `test_a_transport_failure_reports_the_request_context` — script a
+  connection error; it becomes a `TelegramError` that mentions the method
+  (and, in this naive version, still includes the URL/token — you will flip
+  this assertion in Lesson 2).
+- `test_the_echo_loop_replies_to_a_message_and_advances_the_offset` — run
+  `run_echo_loop` against `FakeTelegram`: one inbound message produces one
   `echo:` reply, and the next poll sends the advanced offset (the max
-  `update_id` in the batch + 1). Cancel the task after the reply; the fake
-  returns empty batches promptly, so an uncancelled loop would spin.
+  `update_id` in the batch + 1). The loop advances the offset before handling
+  the batch, so have `FakeTelegram` record polls and wait for the second
+  `get_updates` call before cancelling the task and asserting the offset.
 
 Run `pytest`; the tests fail because `telegram.py` and the echo loop do not
 exist yet.
@@ -570,10 +674,11 @@ exist yet.
   - `send_message(chat_id, text, reply_to=None)` sends JSON `chat_id`, `text`,
     and `reply_to_message_id` only when `reply_to` is not `None`; no
     `parse_mode`.
-  - `_to_update(raw)` handles message fields, non-message updates, missing
-    `from`/`chat`/`text`, and non-string text.
+  - `_to_update(raw)` maps the four fields above and handles non-message
+    updates, missing `chat`/`message_id`/`text`, and non-string text.
 - `src/sebastian_telegram/main.py`: replace the L0 placeholder `cli()` with a
-  minimal echo loop:
+  minimal echo loop (put the loop in `async def run_echo_loop(telegram:
+  Telegram, poll_timeout: int) -> None` so tests can inject `FakeTelegram`):
   - read `SEBASTIAN_TELEGRAM_TOKEN` (fail with a plain message if absent),
     `SEBASTIAN_TELEGRAM_API_BASE_URL` (default
     `https://api.telegram.org`), `SEBASTIAN_TELEGRAM_POLL_TIMEOUT` (default
@@ -588,9 +693,9 @@ exist yet.
     f"echo: {text}", reply_to=message_id)`;
   - on error, print the raw exception (including URL) to stderr and continue;
     a short sleep after an error avoids a hot error loop;
-  - filter out updates without a chat or without a string/truthy text, and
-    ignore bot senders only if you choose to add that early — the full
-    filtering rules arrive in L4.
+  - filter out updates without a chat or without a string/truthy text. Bot
+    sender filtering and the full filtering rules arrive in L4, along with the
+    `from_bot` field they need.
 - Do **not** add allowlist, `pi`, config validation, secrets or logging
   infrastructure yet. Those are the next lessons.
 
@@ -641,11 +746,12 @@ Stop the loop with Ctrl-C.
   with `timeout=0`, or you are retrying in a tight error loop without a sleep.
 - `chat not found` when sending: the chat must have started the bot first; use
   your own user ID from `getUpdates`.
-- A local fake server hanging: make sure it sends `Content-Length` and closes
-  the connection; use `Connection: close`.
-- The echo loop spins hot in tests: the fake server should return an empty
-  update list promptly, and the test should cancel the loop after the expected
-  reply.
+- `MockTransport` handler not seeing the request you expected: it receives
+  the final `httpx.Request`; use `request.url.path` and
+  `json.loads(request.content)`, not `request.url` full-string matching.
+- The echo loop spins hot in tests: `FakeTelegram.get_updates` should return
+  `[]` promptly (after yielding), and the test should cancel the loop after
+  the expected reply.
 
 ## Reference
 

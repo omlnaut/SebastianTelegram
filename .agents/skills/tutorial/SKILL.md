@@ -11,7 +11,9 @@ Reference implementation: the `integration/...` branch contains a complete imple
 ## How to structure the lessons
 
 - **Top-down** Start simple, show that the easy path works. Then introduce/point out problems, which then get fixed (making the state more and more complex, but starting from a manageable easy solution. Even if that means that larger parts have to be re-implemented later).
-	- Only introduce what's actually needed for the current state. i.e. no adding dependencies because "they will be needed later". The tutorial should feel like we're doing this for the first time, step by step.
+	- Write as if the human is building the project by hand, step by step, in the pre-AI era. The author knows where the project is going; that is the advantage. Use that knowledge to choose a sensible path and skip dead ends, not to front-load the destination.
+	- Only introduce something (a dependency, abstraction, data field, config option, method, concept, error case, test, ...) if the human either directly needs it in the current slice, or you have already explained why they will need it. "We'll need it later" or "it's part of the API/library" is not an explanation. If you pre-introduce something for a near lesson, first give the top-down view of what we're trying to achieve and state the concrete job it will do there and why it belongs now. Otherwise leave it out until the lesson that uses it.
+	- Before asking the human to build something, explain what the current slice is trying to achieve and how each new piece serves it. Every class, field, flag and test assertion should have a visible purpose at that point.
 - **Focus on concepts** Only introduce concepts and give syntax examples where needed. No full implementation; that is supposed to be done by hand by the human.
 - **Verifiable increments** Every lesson should result in a verifiable change — verifiable by the human. Vertical slices are probably a good idea.
 	- if possible, include automated tests (to be written by the human) that fail at the start of the tutorial. goal is to have the human see how the systems breaks, or where it doesn't behave like intended yet
@@ -44,9 +46,11 @@ external system (HTTP API, CLI, systemd, filesystem, protocol), include:
   `409 Conflict`, `timeout` too short, missing field on a non-text update)
   and what causes them.
 
-If a lesson's "Build it" section lists a behaviour or field that the concepts
-section did not explain, the lesson is incomplete. Check each lesson against
-this list before finishing it.
+If a lesson's "Build it" section lists a behaviour, field, method, dependency or
+other element that the concepts section did not explain, the lesson is
+incomplete. Each one must be justified either by a job in the current slice or
+by an explicitly explained upcoming need. Check each lesson against this list
+before finishing it.
 
 ## Deliverable
 1. Identify which technologies/concepts are needed for full understanding. For each, ask the user if/how much they want to include that in the tutorial

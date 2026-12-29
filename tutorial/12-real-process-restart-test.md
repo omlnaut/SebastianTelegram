@@ -16,9 +16,10 @@ core, not the service. Two wiring guarantees remain unproven:
 2. **Restart contract**: after a SIGKILL, a new process starts against the same
    env and state, reads the fake Bot API, answers the next message, and logs
    no token. The unit later promises `Restart=always` + `RestartSec=5`; this
-   lesson proves the application half without relying on systemd — and ends up
-   reusing the same fake servers as the earlier lessons, but over real
-   processes and real sockets.
+   lesson proves the application half without relying on systemd. It is also
+   the one place where an in-process `httpx.MockTransport` cannot help: the
+   child process opens real sockets, so the test needs a real local HTTP
+   stand-in.
 
 ## Concepts
 
@@ -60,8 +61,10 @@ tests cover production wiring.
 
 ### The local fake Bot API for the restart test
 
-`tests/test_service_restart.py` embeds a tiny threaded
-`http.server.ThreadingHTTPServer` stand-in:
+Because the bridge runs in a separate process, earlier in-process fakes do not
+apply. `tests/test_service_restart.py` embeds a tiny threaded
+`http.server.ThreadingHTTPServer` stand-in (this replaces the `MockTransport`
+handlers from earlier lessons for this test only):
 
 - binds `127.0.0.1:0`, exposes `base_url` = `http://127.0.0.1:<port>`;
 - `getUpdates` returns queued messages as a list using the Bot API envelope
@@ -136,8 +139,8 @@ bridge process → `pi` subprocess → fixture output.
 
 `tests/test_service_restart.py`:
 
-- helper `FakeBotApi` (threaded HTTP server) with `base_url`, `add_message`,
-  `answers`, `update_calls`, start/stop.
+- helper `FakeBotApi` (embedded threaded HTTP server) with `base_url`,
+  `add_message`, `answers`, `update_calls`, start/stop.
 - `service_env(tmp_path, base_url)` helper writing token file `600` and
   constructing the env including `FAKE_PI_FIXTURE`, `FAKE_PI_RECORD`,
   `SEBASTIAN_TELEGRAM_API_BASE_URL=base_url`, `SEBASTIAN_TELEGRAM_STATE_DIR` or

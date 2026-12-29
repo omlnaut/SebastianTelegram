@@ -8,8 +8,9 @@ Terms used throughout the tutorial and the reference implementation.
   schedules turns, and replies.
 - **Chat** — a Telegram chat ID (`chat_id`). The unit of session policy and
   queueing. One chat has one session and one FIFO queue.
-- **Update** — one item delivered by Telegram's `getUpdates`. The bridge only
-  cares about `update_id`, `chat_id`, `message_id`, `from_bot`, and `text`.
+- **Update** — one item delivered by Telegram's `getUpdates`. The bridge's port
+  model starts with `update_id`, `chat_id`, `message_id`, and `text` (L1);
+  Lesson 4 adds `from_bot` when bot-sender filtering needs it.
 - **Message** — a user's inbound text, or the bridge's answer to it.
 - **Turn** — one `pi` subprocess run for one prompt on one session.
 - **Session** — `pi`'s working context, named by `--session-id`. Default name is
