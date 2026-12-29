@@ -25,8 +25,14 @@ Each lesson has the same shape:
    edge cases and trade-offs behind it. For long-running clients this includes
    how the loop, timeouts, offsets/state and shutdown actually work. Syntax
    examples appear only where they help.
-4. **Write these failing tests first** — behaviours and assertions. You write
-   the pytest code yourself. Run it and watch it fail for the right reason.
+4. **Write these failing tests first** — first create the lesson's importable
+   skeleton: the exact files, classes/fields, function/method signatures and
+   test doubles the tests import or construct, with dummy bodies only. Then
+   write the pytest tests. Each listed test names its test level/seam (pure
+   unit, HTTP boundary, fake-port loop, real process, static file check), the
+   call under test, the setup, and the assertions. Run pytest and watch the
+   tests collect and fail inside their bodies for the right reason, not at
+   import.
 5. **Build it** — the interfaces and rules the implementation must honour, not
    the code.
 6. **Verify** — automated checks plus, where useful, a live check against the

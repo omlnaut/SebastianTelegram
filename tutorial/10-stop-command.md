@@ -126,52 +126,170 @@ branch. Don't collapse the two into one condition.
 
 ## Write these failing tests first
 
-Extend `tests/fakes.py` for the delivery race: `FakeTelegram` gains
-`send_gate` (an `asyncio.Event` that blocks `send_message` until released)
-and `send_started` (an `asyncio.Event` set when `send_message` begins). These
-let a test hold delivery in flight while sending `/stop`.
+### Create the importable skeleton and fakes first
 
-In `tests/test_bridge.py`:
+Add the turn-lifecycle fields, stop callback signature, and constant before
+writing the tests. Keep bodies dummy (`raise NotImplementedError`) and
+constructors only accepting/storing arguments.
 
-- `test_stop_ends_the_running_turn_without_a_failure_notice_or_partial_output`
-  — hold turn 1; send `/stop`; both tasks finish within ~2 s; the handle is
-  `terminated`; no messages and no documents sent (even though the result text
-  is non-empty and looks like an abort).
-- `test_stop_after_the_process_exited_does_not_suppress_the_finished_answer` —
-  gate `send_message` so the turn's result is in hand and delivery is in
-  flight; send `/stop`; release gate; assert the finished answer is delivered
-  **and** `/stop` replied `nothing is running`; handle `terminated is False`.
-- `test_the_queued_correction_still_runs_after_stop` — hold turn 1, queue
-  message 2 (queued framing), then `/stop`; gather; sessions `["tg-7", "tg-7"]`;
-  prompts `["wrong direction", "(sent while you were working: do this
-  instead)"]`; only the correction's answer is sent (`reply_to=2`).
-- `test_stop_works_with_a_botname_suffix` — `/stop@sebastian_bot` terminates
-  the turn, no reply.
-- `test_stop_while_idle_replies_that_nothing_is_running` — no pi starts;
-  sent message text `"nothing is running"`, `reply_to` the `/stop` message id.
-- `test_stop_is_not_forwarded_to_the_agent` — `/stop` never starts a pi turn.
-- `test_stop_in_a_chat_off_the_allowlist_is_ignored_silently` — no send, no pi.
-- `test_stop_only_signals_the_running_turn_of_its_own_chat` — chat 7 running,
-  `/stop` from chat 8 replies `nothing is running` to chat 8; chat 7's handle
-  not terminated; releasing chat 7 still delivers its answer.
-- `test_stop_before_the_spawn_attaches_terminates_the_new_handle` — optional
-  direct race test: make `FakePi.start` wait on an event, send `/stop`, release
-  spawn, assert handle terminated and no deadlock.
-- `test_stop_after_a_failed_spawn_does_not_hang` — `FakePi.fail_next` raises
-  `OSError`; `/stop` races; both settle promptly.
-- `test_a_stopped_turn_does_not_fail_the_update_or_stall_the_frontier` — the
-  update for a stopped turn is considered handled (frontier advances) even
-  though nothing was posted.
+`src/sebastian_telegram/scheduler.py`:
 
-In `tests/test_pi_adapter.py`:
+```python
+STOP_GRACE_SECONDS = 5.0
 
-- Keep L3's process-group termination test green; add:
-- `test_terminate_before_exit_is_a_noop_after_exit` — call `terminate` twice /
-  after normal completion; no error, result unchanged (except terminated flag
-  if set before exit).
-- `test_a_terminated_run_reports_aborted_and_stop_reason_aborted` — long fake
-  `pi` terminated with no final message yields `aborted=True`,
-  `stop_reason="aborted"`.
+class Turn:
+    stop_requested: bool
+    completed: bool
+    # private: _handle, _attached event
+    def __init__(self) -> None:
+        ...  # set flags/event; no handle attached yet
+    def attach(self, handle: TurnHandle | None) -> None:
+        raise NotImplementedError
+    async def handle(self) -> TurnHandle | None:
+        raise NotImplementedError
+
+class Scheduler:
+    def __init__(
+        self,
+        telegram: Telegram,
+        logger: logging.Logger,
+        run_message: Callable[[Update, str, Turn], Awaitable[None]],
+        start_new_session: Callable[[Update], Awaitable[None]],
+        *,
+        secret: Secret | None = None,
+    ) -> None:
+        ...
+    async def stop(self, chat_id: int, grace: float = STOP_GRACE_SECONDS) -> bool:
+        raise NotImplementedError
+```
+
+`run_message` now takes `(update, prompt, turn)`; the worker sets `self.turn`
+before calling it and clears it in `finally`.
+
+`src/sebastian_telegram/bridge.py`:
+
+```python
+NOTHING_RUNNING = "nothing is running"
+
+async def _run_turn(self, update: Update, prompt: str, turn: Turn) -> None:
+    raise NotImplementedError
+```
+
+`_handle_stop` is an internal helper (no test imports it); `handle_update`
+routes `"stop"` before the scheduler. `pi.py`'s existing `TurnHandle` protocol
+(`terminate(grace: float) -> None`) already has the shape this lesson needs.
+
+Extend the test doubles before the tests:
+
+- `FakeTelegram` gains `send_gate` (an `asyncio.Event` that blocks
+  `send_message` until released) and `send_started` (an `asyncio.Event` set when
+  `send_message` begins). Set `send_gate` before the trigger so delivery can be
+  held in flight while `/stop` is sent.
+- For the optional pre-spawn race test, let `FakePi.start` wait on an event
+  (e.g. a `spawn_gate`/`start_gate`) before creating/attaching its handle so
+  `/stop` can arrive before `start()` returns.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+In `tests/test_bridge.py` (bridge integration/race tests: real
+`Bridge`/`Scheduler`, real `StateStore` on `tmp_path`, in-memory fakes, no
+HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_stop_ends_the_running_turn_without_a_failure_notice_or_partial_output`.
+  - **Call under test:** `Bridge.run()` with turn 1 held, then `/stop` update.
+  - **Setup:** `FakePi.hold()` holds turn 1; `FakePi` handle's eventual result
+    has non-empty abort-looking text; send `/stop` while held.
+  - **Assert:** both tasks finish within ~2 s; handle `terminated is True`; no
+    `send_message` and no `send_document` calls.
+- **Bridge integration race test** —
+  `test_stop_after_the_process_exited_does_not_suppress_the_finished_answer`.
+  - **Call under test:** `Bridge.run()` with delivery held inside
+    `send_message`, then `/stop`.
+  - **Setup:** set `FakeTelegram.send_gate`; wait for `send_started` (result is
+    in hand, delivery in flight); send `/stop`; release gate.
+  - **Assert:** the finished answer is delivered **and** `/stop` replied
+    `"nothing is running"`; handle `terminated is False`.
+- **Bridge integration test** — `test_the_queued_correction_still_runs_after_stop`.
+  - **Call under test:** `Bridge.run()` with turn 1 held, queued message 2
+    (`"do this instead"`), then `/stop`.
+  - **Setup:** message ids such that message 2 has `reply_to=2`; release/gather
+    all tasks.
+  - **Assert:** sessions `["tg-7", "tg-7"]`; prompts `["wrong direction",
+    "(sent while you were working: do this instead)"]`; only the correction's
+    answer is sent with `reply_to=2`.
+- **Bridge integration test** — `test_stop_works_with_a_botname_suffix`.
+  - **Call under test:** `Bridge.run()` holding a turn, then
+    `/stop@sebastian_bot`.
+  - **Setup:** held turn; bot-suffixed stop update.
+  - **Assert:** turn handle is terminated and no reply message is sent.
+- **Bridge integration test** — `test_stop_while_idle_replies_that_nothing_is_running`.
+  - **Call under test:** `Bridge.run()` with one `/stop` update and no running
+    turn.
+  - **Setup:** idle chat, no `FakePi` started.
+  - **Assert:** no pi start; one sent message with text `"nothing is running"`
+    and `reply_to` equal to the `/stop` message's id.
+- **Bridge integration test** — `test_stop_is_not_forwarded_to_the_agent`.
+  - **Call under test:** `Bridge.run()` with `/stop` while a turn is running
+    (or idle).
+  - **Setup:** allowlisted chat; record `FakePi.started`.
+  - **Assert:** `/stop` never starts a pi turn.
+- **Bridge integration test** —
+  `test_stop_in_a_chat_off_the_allowlist_is_ignored_silently`.
+  - **Call under test:** `Bridge.run()` with `/stop` from a non-allowlisted
+    chat.
+  - **Setup:** allowlist only chat 7; stop from chat 99.
+  - **Assert:** no send and no pi start.
+- **Bridge integration test** —
+  `test_stop_only_signals_the_running_turn_of_its_own_chat`.
+  - **Call under test:** `Bridge.run()` with chat 7 running and `/stop` from
+    chat 8.
+  - **Setup:** both chats allowlisted; chat 7 held; stop from chat 8; then
+    release chat 7.
+  - **Assert:** chat 8 gets `"nothing is running"` with its message id; chat 7
+    handle `terminated is False`; releasing chat 7 still delivers its answer.
+- **Bridge integration race test (optional)** —
+  `test_stop_before_the_spawn_attaches_terminates_the_new_handle`.
+  - **Call under test:** `Bridge.run()` where `FakePi.start` is blocked on an
+    event, then `/stop`, then release spawn.
+  - **Setup:** use the `FakePi` spawn gate so `/stop` reaches `Scheduler.stop`
+    before `start()` returns.
+  - **Assert:** once spawn releases, the attached handle is terminated and both
+    tasks settle without deadlock.
+- **Bridge integration race test** — `test_stop_after_a_failed_spawn_does_not_hang`.
+  - **Call under test:** `Bridge.run()` with `FakePi.fail_next` holding an
+    `OSError`, racing a `/stop`.
+  - **Setup:** spawn fails (so `attach(None)` must happen); `/stop` arrives
+    around the same time.
+  - **Assert:** both tasks settle promptly; stop does not wait forever for a
+    handle.
+- **Bridge integration/frontier test** —
+  `test_a_stopped_turn_does_not_fail_the_update_or_stall_the_frontier`.
+  - **Call under test:** `Bridge.run()` with a running turn stopped by
+    `/stop`, using a real `StateStore`.
+  - **Setup:** held turn, `/stop`; after settle inspect persisted state offset.
+  - **Assert:** the stopped turn's update counts as handled (frontier advances
+    past it) even though nothing was posted.
+
+In `tests/test_pi_adapter.py` (subprocess integration tests with fake `pi`):
+
+- Keep L3's `test_terminate_kills_the_whole_process_group` green.
+- **Subprocess termination test** —
+  `test_terminate_before_exit_is_a_noop_after_exit`.
+  - **Call under test:** `handle.terminate(grace=...)` twice / after normal
+    completion, then `handle.result()`.
+  - **Setup:** quick fake `pi` with `final_text.jsonl`.
+  - **Assert:** no error; result is unchanged (except the terminated flag if
+    set before exit).
+- **Subprocess termination test** —
+  `test_a_terminated_run_reports_aborted_and_stop_reason_aborted`.
+  - **Call under test:** `handle = await pi.start(...)`; `await
+    handle.terminate(grace=...)`; `result = await handle.result()`.
+  - **Setup:** long `FAKE_PI_SLEEP` with no final message emitted.
+  - **Assert:** `result.aborted is True` and `result.stop_reason == "aborted"`.
 
 ## Build it
 

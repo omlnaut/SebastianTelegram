@@ -104,45 +104,169 @@ handle_update:
 
 ## Write these failing tests first
 
+### Create the importable skeleton and fakes first
+
+Add the status/clock shapes before writing the tests. Keep bodies dummy
+(`raise NotImplementedError`) and constructors only accepting/storing arguments.
+
+`src/sebastian_telegram/clock.py`: add `monotonic` to `Clock` and
+`SystemClock`:
+
+```python
+class Clock(Protocol):
+    def now(self) -> float: ...
+    def monotonic(self) -> float: ...
+
+class SystemClock:
+    def now(self) -> float:
+        raise NotImplementedError
+    def monotonic(self) -> float:
+        raise NotImplementedError
+```
+
+`src/sebastian_telegram/scheduler.py`:
+
+```python
+@dataclass(frozen=True)
+class ChatStatus:
+    running: bool
+    started_at: float | None
+    queued: int
+
+class Turn:
+    stop_requested: bool
+    completed: bool
+    started_at: float | None
+    def __init__(self, started_at: float | None = None) -> None:
+        ...  # accept/store start stamp; flags/event as in L10
+    # attach/handle from L10
+
+class Scheduler:
+    def __init__(
+        self,
+        telegram: Telegram,
+        logger: logging.Logger,
+        run_message: Callable[[Update, str, Turn], Awaitable[None]],
+        start_new_session: Callable[[Update], Awaitable[None]],
+        *,
+        clock: Clock,
+        secret: Secret | None = None,
+    ) -> None:
+        ...
+    def begin_turn(self) -> Turn:
+        raise NotImplementedError
+    def status(self, chat_id: int) -> ChatStatus:
+        raise NotImplementedError
+```
+
+`_ChatWorker.waiting_messages` is an internal counter; tests observe it through
+`Scheduler.status(chat_id)` / `/status`. `Scheduler.status` is synchronous
+(returns a `ChatStatus`, never awaits).
+
+`src/sebastian_telegram/bridge.py`:
+
+```python
+def status_line(status: ChatStatus, session_id: str, clock: Clock) -> str:
+    raise NotImplementedError
+```
+
+`_handle_status` is internal. `Bridge` already receives `clock` and passes it
+to the scheduler.
+
 Extend `FakeClock` from L5 with a controllable `mono` value (e.g. default
-`0.0`) returned by `monotonic()` so elapsed-time tests do not sleep.
+`0.0`) returned by `monotonic()`, so elapsed-time tests do not sleep.
 
-Unit test for the pure line (optional but nice):
+### Tests
 
-- `test_status_line_formats_idle_and_running` — idle with session `tg-7-2` →
-  `idle, 0 queued, session tg-7-2`; running with `started_at=1000`,
-  `clock.mono=1012` → `running for 12s, 2 queued, session tg-7`;
-  clock before start → `running for 0s` (clamped).
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
 
-Bridge tests:
+Unit test for the pure line (in `tests/test_bridge.py`):
 
-- `test_status_while_idle_reports_idle_zero_queued_and_the_current_session` —
-  seed state with session `tg-7-2`; `/status` → pi not started, sent
-  `SentMessage(chat_id=7, text="idle, 0 queued, session tg-7-2",
-  reply_to=9)`.
-- `test_status_mid_run_reports_running_an_increasing_elapsed_time_and_the_queue`
-  — hold turn 1, queue two messages; advance `FakeClock.mono` by 12, `/status`
-  → `running for 12s, 2 queued, session tg-7`; advance by 30, `/status` →
-  `running for 42s, 2 queued, session tg-7`; release and gather.
-- `test_status_answers_immediately_even_while_a_long_turn_is_running` — hold
-  turn 1; `/status` completes within 1 s while the running task is still not
-  done; reply says `running for 0s, 0 queued, session tg-7`; after release the
-  long answer follows.
-- `test_status_after_the_turn_finishes_reports_idle_again` — run a quick turn,
-  then `/status` → idle line.
-- `test_status_is_one_line_of_plain_text` — no `\n`, short, no document.
-- `test_status_is_not_forwarded_to_the_agent` — no pi start.
-- `test_status_works_with_a_botname_suffix` — `/status@sebastian_telegram_bot`
-  → idle line.
-- `test_status_in_a_chat_off_the_allowlist_is_ignored_silently` — no send.
-- `test_status_reports_only_its_own_chats_run_and_queue` — chat 7 running with
-  one queued; `/status` from chat 8 → `idle, 0 queued, session tg-8`.
-- `test_status_after_new_reports_the_new_session` — optional: `/new` then
-  `/status` shows `tg-7-1`.
-- `test_new_is_not_counted_as_a_queued_message` — while A runs, `/new` +
-  message B: `/status` reports `1 queued`, not 2.
-- `test_status_does_not_alter_the_queue_or_the_running_turn` — implicit in the
-  above; hold and check turn still running and answers after release.
+- **Unit/helper test** — `test_status_line_formats_idle_and_running`.
+  - **Call under test:** `status_line(status, session_id, clock)` directly.
+  - **Setup:** idle `ChatStatus(running=False, started_at=None, queued=0)`
+    with session `tg-7-2`; running `ChatStatus(running=True,
+    started_at=1000, queued=2)` with `FakeClock.mono=1012`; one case where
+    clock mono is before `started_at`.
+  - **Assert:** idle -> `idle, 0 queued, session tg-7-2`; running ->
+    `running for 12s, 2 queued, session tg-7`; clock before start ->
+    `running for 0s` (clamped).
+
+Bridge tests (bridge integration tests: real `Bridge`/`Scheduler`, real
+`StateStore` on `tmp_path`, `FakeTelegram`/`FakePi`/`FakeClock`, no
+HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_status_while_idle_reports_idle_zero_queued_and_the_current_session`.
+  - **Call under test:** `Bridge.run()` handling one `/status` update.
+  - **Setup:** seed state with session `tg-7-2`; `/status` message id 9.
+  - **Assert:** no pi start; one sent message `SentMessage(chat_id=7,
+    text="idle, 0 queued, session tg-7-2", reply_to=9)`.
+- **Bridge integration/clock test** —
+  `test_status_mid_run_reports_running_an_increasing_elapsed_time_and_the_queue`.
+  - **Call under test:** `Bridge.run()` with turn 1 held, two messages queued,
+    then two `/status` updates.
+  - **Setup:** `FakeClock.mono` controllable; advance by 12 before first
+    `/status`, by 30 before second; release and gather.
+  - **Assert:** first reply `running for 12s, 2 queued, session tg-7`; second
+    `running for 42s, 2 queued, session tg-7`.
+- **Bridge integration/race test** —
+  `test_status_answers_immediately_even_while_a_long_turn_is_running`.
+  - **Call under test:** `Bridge.run()` with turn 1 held, then `/status`.
+  - **Setup:** long-running held turn; `/status` task must complete while the
+    turn task is still pending.
+  - **Assert:** `/status` completes within 1 s; reply says
+    `running for 0s, 0 queued, session tg-7`; after release the long answer
+    follows.
+- **Bridge integration test** —
+  `test_status_after_the_turn_finishes_reports_idle_again`.
+  - **Call under test:** `Bridge.run()` with one quick message, then `/status`.
+  - **Setup:** quick `FakePi` result; wait for answer before sending `/status`.
+  - **Assert:** `/status` reply is the idle line for that session.
+- **Bridge integration test** — `test_status_is_one_line_of_plain_text`.
+  - **Call under test:** `Bridge.run()` handling `/status`.
+  - **Setup:** idle chat with default state.
+  - **Assert:** sent text has no `\n`, is short (<100 chars), and no document is
+    sent.
+- **Bridge integration test** — `test_status_is_not_forwarded_to_the_agent`.
+  - **Call under test:** `Bridge.run()` handling `/status`.
+  - **Setup:** allowlisted chat; `FakePi` records starts.
+  - **Assert:** no pi start.
+- **Bridge integration test** — `test_status_works_with_a_botname_suffix`.
+  - **Call under test:** `Bridge.run()` handling
+    `/status@sebastian_telegram_bot`.
+  - **Setup:** idle chat.
+  - **Assert:** idle status line is sent; command is not forwarded to pi.
+- **Bridge integration test** —
+  `test_status_in_a_chat_off_the_allowlist_is_ignored_silently`.
+  - **Call under test:** `Bridge.run()` with `/status` from a non-allowlisted
+    chat.
+  - **Setup:** allowlist excludes that chat.
+  - **Assert:** no send and no pi start.
+- **Bridge integration test** —
+  `test_status_reports_only_its_own_chats_run_and_queue`.
+  - **Call under test:** `Bridge.run()` with chat 7 running + one queued, and
+    `/status` from chat 8.
+  - **Setup:** both chats allowlisted; chat 7 held; status from chat 8.
+  - **Assert:** chat 8 reply `idle, 0 queued, session tg-8`.
+- **Bridge integration test (optional)** —
+  `test_status_after_new_reports_the_new_session`.
+  - **Call under test:** `Bridge.run()` handling `/new` then `/status`.
+  - **Setup:** fresh state; `/new` first, then status.
+  - **Assert:** reply shows `tg-7-1`.
+- **Bridge integration test** — `test_new_is_not_counted_as_a_queued_message`.
+  - **Call under test:** `Bridge.run()` while A is held, then `/new` + message
+    B, then `/status`.
+  - **Setup:** `FakePi.hold()` holds A; queue `/new` and B.
+  - **Assert:** `/status` reports `1 queued`, not 2 (markers are not counted).
+- **Bridge integration test** —
+  `test_status_does_not_alter_the_queue_or_the_running_turn`.
+  - **Call under test:** `Bridge.run()` with held turn, `/status`, then
+    release.
+  - **Setup:** hold a turn; send `/status` while held.
+  - **Assert:** turn is still running after `/status` and its answer arrives
+    after release; queue is unchanged.
 
 ## Build it
 

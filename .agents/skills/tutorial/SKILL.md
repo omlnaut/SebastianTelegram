@@ -17,6 +17,8 @@ Reference implementation: the `integration/...` branch contains a complete imple
 - **Focus on concepts** Only introduce concepts and give syntax examples where needed. No full implementation; that is supposed to be done by hand by the human.
 - **Verifiable increments** Every lesson should result in a verifiable change — verifiable by the human. Vertical slices are probably a good idea.
 	- if possible, include automated tests (to be written by the human) that fail at the start of the tutorial. goal is to have the human see how the systems breaks, or where it doesn't behave like intended yet
+	- **Importable skeleton before failing tests.** A test that dies at collection with `ModuleNotFoundError`/`ImportError` only says a name is missing; it does not exercise behaviour. Before the tests in every lesson, state the exact files, classes/dataclasses, fields and types, Protocols, function/method names, method signatures, constructor arguments, constants, and test doubles the tests will import or construct. List only what this lesson introduces or changes; mark it as structural shells with dummy bodies (`raise NotImplementedError`, `pass`, or `...`), not implementation. The human creates those shells, then runs the tests and sees them collect and fail inside their bodies. Include a pasteable minimal skeleton where it makes the shape unambiguous, and keep signature lists in sync with the “Build it” section.
+	- **Annotate every test.** For each test in “Write these failing tests first”, state: (1) the test level/seam — pure unit, HTTP-boundary with `httpx.MockTransport`, loop/bridge with fake ports, real subprocess/HTTP integration, static config/unit-file check, etc.; (2) the exact function, method, or helper under test; (3) the setup/fixtures/fakes/scripted responses it runs against; and (4) the assertions, including which call produced which observable effect. Do not rely on the test name to communicate these. If a test name is misleading (for example a mapping test called `test_get_updates_...`), say so explicitly or suggest a clearer name.
 
 ## Depth D is the default
 
@@ -51,6 +53,18 @@ other element that the concepts section did not explain, the lesson is
 incomplete. Each one must be justified either by a job in the current slice or
 by an explicitly explained upcoming need. Check each lesson against this list
 before finishing it.
+
+Also check before finishing a lesson:
+
+- Every name, field, method, constructor option, helper, or fake that a test
+  imports or constructs appears in the lesson's skeleton section, with its
+  module path and signature/type shape.
+- The skeleton contains no behaviour that belongs to “Build it”; it only makes
+  the tests importable and constructible so they fail on assertions or
+  `NotImplementedError`.
+- Every listed test names its seam/level, call under test, setup, and
+  assertions, and the “Run pytest” sentence says the tests should collect and
+  fail inside their bodies, not at import.
 
 ## Deliverable
 1. Identify which technologies/concepts are needed for full understanding. For each, ask the user if/how much they want to include that in the tutorial

@@ -517,6 +517,125 @@ First add the dependencies this lesson actually needs:
   `asyncio_default_fixture_loop_scope = "function"`
 - `pip install -e '.[dev]'` again.
 
+### Create the importable skeleton first
+
+If you write the tests before the module exists, pytest stops at collection
+with `ModuleNotFoundError` / `ImportError`. That only tells you a name is
+missing; it does not exercise any behaviour. So before writing the tests,
+create the following **empty structural shells**: the names, fields and method
+signatures the tests will import. Do not implement their behaviour yet —
+leave the method bodies as `raise NotImplementedError` (or `...` where the
+body can do nothing). You will fill them in under “Build it” after watching
+the tests fail for the right reason.
+
+Keep the module path and names consistent between this skeleton, the tests,
+and the examples below. The tutorial uses `src/sebastian_telegram/telegram.py`;
+if you prefer a package layout such as `telegram_client/`, that is fine, but
+then import from it consistently in both the code and the tests.
+
+`src/sebastian_telegram/telegram.py` must define:
+
+- `Update`: a frozen dataclass with exactly these fields and types:
+  `update_id: int`, `chat_id: int | None`, `message_id: int | None`,
+  `text: str | None`. Tests construct/compare these and read the four fields.
+- `TelegramError`: an exception class; tests catch it and inspect its message.
+- `Telegram`: a `Protocol` with two async methods:
+  `get_updates(offset: int | None, timeout: int) -> list[Update]` and
+  `send_message(chat_id: int, text: str, reply_to: int | None = None) -> None`.
+  `FakeTelegram` implements this shape.
+- `BotApiClient`: constructed as
+  `BotApiClient(token: str, base_url: str, *, client: httpx.AsyncClient | None = None)`.
+  It exposes the same two async methods as `Telegram`. The constructor only
+  needs to accept (and may store) its arguments for now so tests can
+  instantiate the client; the methods stay unimplemented.
+- `_to_update(raw: dict) -> Update`: module-level function imported directly by
+  the mapping tests.
+
+A minimal skeleton looks like this:
+
+```python
+# src/sebastian_telegram/telegram.py
+from dataclasses import dataclass
+from typing import Protocol
+
+import httpx
+
+
+@dataclass(frozen=True)
+class Update:
+    update_id: int
+    chat_id: int | None
+    message_id: int | None
+    text: str | None
+
+
+class TelegramError(Exception):
+    pass
+
+
+class Telegram(Protocol):
+    async def get_updates(self, offset: int | None, timeout: int) -> list[Update]:
+        ...
+
+    async def send_message(
+        self, chat_id: int, text: str, reply_to: int | None = None
+    ) -> None:
+        ...
+
+
+class BotApiClient:
+    def __init__(
+        self,
+        token: str,
+        base_url: str,
+        *,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.token = token
+        self.base_url = base_url
+        self._client = client
+
+    async def get_updates(self, offset: int | None, timeout: int) -> list[Update]:
+        raise NotImplementedError
+
+    async def send_message(
+        self, chat_id: int, text: str, reply_to: int | None = None
+    ) -> None:
+        raise NotImplementedError
+
+
+def _to_update(raw: dict) -> Update:
+    raise NotImplementedError
+```
+
+`src/sebastian_telegram/main.py` must expose the loop entry point the echo-loop
+test imports:
+
+- `async def run_echo_loop(telegram: Telegram, poll_timeout: int) -> None`.
+  Leave its body as `raise NotImplementedError` for now. `cli()` can stay as
+  the L0 placeholder until you wire the real client into it.
+
+```python
+# src/sebastian_telegram/main.py
+from sebastian_telegram.telegram import Telegram
+
+
+async def run_echo_loop(telegram: Telegram, poll_timeout: int) -> None:
+    raise NotImplementedError
+
+
+def cli() -> None:
+    ...  # keep the L0 placeholder for now
+```
+
+You do not need stubs for private helpers such as `_url` or `_call` yet: no
+test imports them directly. Add them when you implement `BotApiClient`.
+
+After creating the skeleton, the tests below should collect successfully and
+fail inside their bodies (`NotImplementedError` or failed assertions), not
+during import. If pytest still reports `ModuleNotFoundError` or `ImportError`,
+fix the skeleton names/module path before writing any behaviour.
+
 ### Testing without a server
 
 Do **not** build a fake HTTP server for this lesson. It is a lot of code
@@ -618,40 +737,92 @@ exhausted, so the test can cancel the loop after the expected reply without it
 spinning. To make this injectable, put the loop in a function taking a
 `Telegram`, e.g. `async def run_echo_loop(telegram: Telegram, poll_timeout:
 int) -> None`, and let `cli()` wire the real `BotApiClient`. Tests in
-`tests/test_telegram_adapter.py` (and `tests/test_echo_loop.py` if you prefer):
+`tests/test_telegram_adapter.py` (and `tests/test_echo_loop.py` if you prefer).
 
-- `test_get_updates_maps_messages_to_the_minimal_update_model` — feed recorded
-  raw payloads (copied from your notebook) to `_to_update`: message fields;
-  also non-message update, photo message (`text=None`), and missing fields
-  must not crash. Assert only the four mapped fields (`update_id`, `chat_id`,
-  `message_id`, `text`) against the exact raw JSON paths shown above. No HTTP
-  needed.
-- `test_get_updates_sends_offset_and_timeout` — request path ends with
-  `/botTEST:TOKEN/getUpdates`; `json.loads(request.content)` contains
-  `timeout` and, when given, `offset`; `allowed_updates` is absent. When
-  `offset=None`, assert the body has no `offset` key (or whatever convention
-  you choose and pin it).
-- `test_send_message_is_plain_text_and_replies_to_the_trigger` — request body
-  has `chat_id`, `text`, optional `reply_to_message_id`, and no `parse_mode`.
-- `test_a_failed_call_raises_telegram_error_with_the_api_description` — script
-  an `ok: false` response with `description`; it becomes a `TelegramError`
-  containing that description.
-- `test_a_non_json_response_is_reported_without_crashing` — script the HTML
-  502 body; a `TelegramError` mentioning the method/status is raised instead
-  of a `JSONDecodeError`.
-- `test_a_transport_failure_reports_the_request_context` — script a
-  connection error; it becomes a `TelegramError` that mentions the method
-  (and, in this naive version, still includes the URL/token — you will flip
-  this assertion in Lesson 2).
-- `test_the_echo_loop_replies_to_a_message_and_advances_the_offset` — run
-  `run_echo_loop` against `FakeTelegram`: one inbound message produces one
-  `echo:` reply, and the next poll sends the advanced offset (the max
-  `update_id` in the batch + 1). The loop advances the offset before handling
-  the batch, so have `FakeTelegram` record polls and wait for the second
-  `get_updates` call before cancelling the task and asserting the offset.
+Each entry below names the test level/seam, the exact function or method under
+test, and the setup it runs against:
 
-Run `pytest`; the tests fail because `telegram.py` and the echo loop do not
-exist yet.
+- **Unit test (pure mapping, no HTTP, no `BotApiClient`)** —
+  `test_get_updates_maps_messages_to_the_minimal_update_model`.
+  - **Call under test:** `_to_update(raw)` directly, once per raw update dict.
+    Despite the test name, this does not call `BotApiClient.get_updates`;
+    you can rename it to `test_to_update_maps_...` if you prefer.
+  - **Setup:** recorded raw update dicts copied from your notebook as test
+    constants/fixtures: a text message, a photo message (no `text`), a
+    non-message update such as `edited_message`, and a message with missing
+    `chat`/`message_id`/`text` fields.
+  - **Assert:** the four mapped fields (`update_id`, `chat_id`, `message_id`,
+    `text`) come from the raw JSON paths shown above; a non-message update
+    still carries its `update_id` with the other fields `None`; a photo gives
+    `text=None`; missing/malformed fields do not raise.
+- **HTTP-boundary test (real `BotApiClient` + `httpx.MockTransport`, no
+  socket)** — `test_get_updates_sends_offset_and_timeout`.
+  - **Call under test:** `await client.get_updates(offset=5, timeout=30)`, and
+    a second case with `offset=None`.
+  - **Setup:** `client = BotApiClient("TEST:TOKEN", "http://fake.telegram",
+    client=http)` where `http` is an `httpx.AsyncClient` wired to
+    `httpx.MockTransport(recording_handler(seen))`; the handler records each
+    `httpx.Request` and returns `{"ok": True, "result": []}`.
+  - **Assert:** request method is `POST`; `request.url.path` is
+    `/botTEST:TOKEN/getUpdates`; `json.loads(request.content)` is
+    `{"offset": 5, "timeout": 30}` for the first call and has `timeout` but
+    no `offset` key when `offset=None`; `allowed_updates` is absent in both.
+- **HTTP-boundary test (real `BotApiClient` + `MockTransport`, no socket)** —
+  `test_send_message_is_plain_text_and_replies_to_the_trigger`.
+  - **Call under test:** `await client.send_message(chat_id=111,
+    text="echo: hi", reply_to=42)`, and a second call with `reply_to=None`.
+  - **Setup:** same recording `MockTransport` setup as the previous test, but
+    the handler returns `{"ok": True, "result": {"message_id": 99, ...}}`.
+  - **Assert:** `request.url.path` ends with `/botTEST:TOKEN/sendMessage`;
+    the JSON body has `chat_id`, `text`, and `reply_to_message_id=42` on the
+    first call; `reply_to_message_id` is absent on the second; `parse_mode` is
+    never present.
+- **HTTP-boundary error test (`BotApiClient` + `MockTransport`)** —
+  `test_a_failed_call_raises_telegram_error_with_the_api_description`.
+  - **Call under test:** a public client method, e.g. `await
+    client.get_updates(offset=None, timeout=0)`. Both public methods go
+    through `_call`, so testing either one covers the shared error path;
+    no need to call `_call` directly.
+  - **Setup:** `MockTransport` handler returns HTTP 400 with body
+    `{"ok": False, "error_code": 400, "description": "Bad Request: chat
+    not found"}`.
+  - **Assert:** `pytest.raises(TelegramError)` and the exception message
+    contains `"Bad Request: chat not found"`.
+- **HTTP-boundary error test (`BotApiClient` + `MockTransport`)** —
+  `test_a_non_json_response_is_reported_without_crashing`.
+  - **Call under test:** `await client.get_updates(offset=None, timeout=0)`.
+  - **Setup:** `MockTransport` handler returns HTTP 502 with the HTML body
+    `b"<html>bad gateway</html>"` and `content-type: text/html`.
+  - **Assert:** a `TelegramError` is raised whose message mentions the method
+    (`getUpdates`) and HTTP status (`502`), not a `JSONDecodeError`.
+- **HTTP-boundary error test (`BotApiClient` + `MockTransport`)** —
+  `test_a_transport_failure_reports_the_request_context`.
+  - **Call under test:** `await client.get_updates(offset=None, timeout=0)`.
+  - **Setup:** `MockTransport` handler raises `httpx.ConnectError("connection
+    refused", request=request)`, attaching the request so its URL is present
+    in the error.
+  - **Assert:** a `TelegramError` is raised whose message mentions the method
+    (`getUpdates`); in this naive lesson the message still contains the
+    URL/token — you will flip this assertion in Lesson 2.
+- **Loop-boundary integration test (real `run_echo_loop` + in-memory
+  `FakeTelegram`, no HTTP)** —
+  `test_the_echo_loop_replies_to_a_message_and_advances_the_offset`.
+  - **Call under test:** `await run_echo_loop(fake, poll_timeout=30)` started
+    as an `asyncio` task, then cancelled after the assertions are ready.
+  - **Setup:** `FakeTelegram` is scripted with one batch containing
+    `Update(update_id=100, chat_id=-42, message_id=7, text="hello")`, then
+    empty batches; its `get_updates` records `(offset, timeout)` and yields to
+    the event loop (`await asyncio.sleep(0)`) on every call. Wait until the
+    fake has recorded the `send_message` reply and a second `get_updates`
+    call, then cancel the task.
+  - **Assert:** `FakeTelegram` recorded exactly one `send_message(-42,
+    "echo: hello", reply_to=7)`; the first poll sent `offset=None,
+    timeout=30`; the second poll sent the advanced offset `101` (`max
+    update_id in the batch + 1`) and the same timeout.
+
+Run `pytest`; with the skeleton in place, the tests now collect and fail
+inside their bodies (`NotImplementedError` or failed assertions) because the
+behaviour is not implemented yet. They should no longer fail at import.
 
 ## Build it
 

@@ -109,55 +109,190 @@ since one worker handles items in order.
 
 ## Write these failing tests first
 
-Unit-level parser tests (same file as bridge tests or `test_bridge.py`):
+### Create the importable skeleton and fakes first
 
-- `test_parse_command_extracts_lowercase_name` — `"/new"` → `"new"`,
-  `"/new@seb_bot"` → `"new"`, `"/NEW"` → `"NEW"` (not matched by bridge,
-  forwarded).
-- `test_parse_command_returns_none_for_plain_text` — `"hello"`,
-  `" /new"`? (`split` handles leading whitespace — decide and test;
-  reference splits on whitespace so `" /new"` → `"new"`), `None`/empty.
-- `test_unknown_slash_commands_are_forwarded_verbatim` — `/help something`
-  starts a `pi` turn with the exact text.
+Add the command parser, scheduler marker shape, and session-state methods
+before writing the tests. Keep bodies dummy (`raise NotImplementedError`) and
+constructors only accepting/storing arguments.
 
-Bridge tests:
+`src/sebastian_telegram/bridge.py`:
 
-- `test_new_while_idle_switches_the_next_message_to_a_fresh_session` — send
-  `/new`, then a message; the message starts with `tg-7-1`; no answer posted
-  for `/new`.
-- `test_new_is_a_fifo_marker_between_two_messages` — send message A, `/new`,
-  message B in one batch (or with A held): A starts on `tg-7`, then `/new`
-  applies, then B starts on `tg-7-1`; order of pi starts/prompts is A then B
-  and sessions are old then new.
-- `test_new_does_not_interrupt_a_running_turn` — hold A, send `/new` and B;
-  release A; A's session remains `tg-7` and A is answered; B uses `tg-7-1`.
+```python
+def parse_command(text: str) -> str | None:
+    raise NotImplementedError
+```
+
+`Bridge.handle_update` routes commands; its constructor signature does not
+change. `_start_new_session(update)` is internal.
+
+`src/sebastian_telegram/scheduler.py`:
+
+```python
+@dataclass
+class QueuedNewSession:
+    update: Update
+    done: asyncio.Future[Exception | None]
+
+QueueItem = QueuedMessage | QueuedNewSession
+
+class Scheduler:
+    def __init__(
+        self,
+        telegram: Telegram,
+        logger: logging.Logger,
+        run_message: Callable[[Update, str], Awaitable[None]],
+        start_new_session: Callable[[Update], Awaitable[None]],
+        *,
+        secret: Secret | None = None,
+    ) -> None:
+        ...  # accept/store; no workers yet
+
+    async def submit(self, update: Update) -> None:
+        raise NotImplementedError
+
+    async def submit_new(self, update: Update) -> None:
+        raise NotImplementedError
+```
+
+`src/sebastian_telegram/state.py`: extend `State` and `StateStore`:
+
+```python
+@dataclass
+class State:
+    offset: int | None = None
+    sessions: dict[int, str] = field(default_factory=dict)
+
+class StateStore:
+    # existing constructor/load/save/offset/set_offset/persist stay
+    def session_for(self, chat_id: int) -> str:
+        raise NotImplementedError
+    def remember_session(self, chat_id: int, session_id: str) -> None:
+        raise NotImplementedError
+    def start_new_session(self, chat_id: int) -> str:
+        raise NotImplementedError
+```
+
+`StateStore.start_new_session` mints/remembers in memory; the bridge persists
+at the command's queue position. `_generation(session_id, chat_id)` is an
+internal helper; tests exercise it through `start_new_session`/`session_for`.
+
+No new test-double classes are needed: reuse `FakeTelegram`, `FakePi` and a real
+`StateStore` on `tmp_path`; pre-write state JSON for persisted-session cases.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+Unit-level parser tests (in `tests/test_bridge.py`; pure function, no bridge):
+
+- **Unit/parser test** — `test_parse_command_extracts_lowercase_name`.
+  - **Call under test:** `parse_command(text)` directly.
+  - **Setup:** strings `"/new"`, `"/new@seb_bot"`, `"/NEW"`.
+  - **Assert:** `"/new" -> "new"`; `"/new@seb_bot" -> "new"`;
+    `"/NEW" -> "NEW"` (bridge matching is exact/lowercase, so it is forwarded).
+- **Unit/parser test** — `test_parse_command_returns_none_for_plain_text`.
+  - **Call under test:** `parse_command(text)` directly.
+  - **Setup:** `"hello"`, leading-whitespace `" /new"` (decide and pin your
+    convention; reference splits whitespace so this gives `"new"`), `None` and
+    empty text.
+  - **Assert:** plain text/None/empty return `None`; pin the leading-whitespace
+    result you choose.
+- **Bridge integration test (command routing)** —
+  `test_unknown_slash_commands_are_forwarded_verbatim`.
+  - **Call under test:** `Bridge.run()` with one update whose text is
+    `"/help something"`.
+  - **Setup:** allowlisted chat; default `FakePi`.
+  - **Assert:** starts one pi turn with the exact prompt `"/help something"`.
+
+Bridge tests (bridge integration tests: real `Bridge`/`Scheduler`, real
+`StateStore` on `tmp_path`, `FakeTelegram`/`FakePi`, no HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_new_while_idle_switches_the_next_message_to_a_fresh_session`.
+  - **Call under test:** `Bridge.run()` receiving `/new`, then a message.
+  - **Setup:** state path fresh; two queued updates.
+  - **Assert:** message starts a pi turn with `session_id="tg-7-1"`; no answer
+    is posted for `/new`.
+- **Bridge integration test** — `test_new_is_a_fifo_marker_between_two_messages`.
+  - **Call under test:** `Bridge.run()` with message A, `/new`, message B in
+    one batch (or A held).
+  - **Setup:** `FakePi` records starts/prompts; state path fresh.
+  - **Assert:** starts are A then B; session ids are `tg-7` then `tg-7-1`;
+    `/new` posts no message.
+- **Bridge integration test** — `test_new_does_not_interrupt_a_running_turn`.
+  - **Call under test:** `Bridge.run()` with A held, then `/new` and B queued.
+  - **Setup:** `FakePi.hold()` holds A; release after queueing `/new`/B.
+  - **Assert:** A remains on `tg-7` and is answered; B starts on `tg-7-1`.
 - (The "`/new` is not counted in queue depth" test belongs in L11 once
   `/status` and the queue-depth counter exist.)
-- `test_new_generation_survives_a_restart` — `/new` → `tg-7-1`; new bridge with
-  same state path; next `/new` → `tg-7-2`, never back to `tg-7-1`.
-- `test_a_persisted_session_is_used_after_a_restart` — pre-write state with
-  `sessions={"7": "tg-7-custom"}`; next message uses `tg-7-custom`. (The state
-  file stores a string; generation parsing only decides the next `/new`.)
-- `test_new_command_works_with_a_botname_suffix` — `/new@mybot` behaves like
-  `/new`.
-- `test_a_failed_new_application_leaves_the_update_unhandled` — optional: if
-  minting raises, `submit_new` re-raises and frontier stays behind.
-- `test_messages_after_failed_turn_before_new_use_old_session` — optional
-  ordering check if you want to pin failure+marker interaction.
+- **Bridge integration/restart test** —
+  `test_new_generation_survives_a_restart`.
+  - **Call under test:** run `Bridge.run()` with `/new`; construct/run a new
+    `Bridge` against the same state path; send another `/new`.
+  - **Setup:** persisted session from first `/new`; new `StateStore`/bridge.
+  - **Assert:** first session is `tg-7-1`; next `/new` mints `tg-7-2` and never
+    reuses `tg-7-1`.
+- **Bridge integration/restart test** —
+  `test_a_persisted_session_is_used_after_a_restart`.
+  - **Call under test:** `Bridge.run()` with one message after loading state.
+  - **Setup:** pre-write state JSON with `"sessions": {"7": "tg-7-custom"}`.
+  - **Assert:** next message starts with `session_id="tg-7-custom"`.
+- **Bridge integration test** — `test_new_command_works_with_a_botname_suffix`.
+  - **Call under test:** `Bridge.run()` with `/new@mybot` then a message.
+  - **Setup:** fresh state; two updates.
+  - **Assert:** behaves like `/new`; next message uses `tg-7-1` and `/new@mybot`
+    is not sent to pi.
+- **Bridge integration failure test** —
+  `test_a_failed_new_application_leaves_the_update_unhandled` (optional).
+  - **Call under test:** `Bridge.run()` with `/new`, where session minting
+    raises (e.g. injected failing `StateStore.start_new_session`).
+  - **Setup:** state path/state double configured to raise; capture logs.
+  - **Assert:** `submit_new` re-raises, `update_failed` is logged, and the
+    persisted frontier stays behind the `/new` update.
+- **Bridge integration ordering test** —
+  `test_messages_after_failed_turn_before_new_use_old_session` (optional).
+  - **Call under test:** `Bridge.run()` with failing message A, then message B
+    before any `/new`.
+  - **Setup:** first `FakePi` result fails; next succeeds.
+  - **Assert:** B still uses the old session id; the failure did not reset the
+    session.
 
-State tests (session mapping and generation minting arrive here with `/new`):
+State tests (unit tests of `StateStore` on temp files, plus one bridge
+persistence test):
 
-- `test_state_round_trips_offset_and_sessions` — save then reload in a new
-  `StateStore` gives the same int-keyed sessions and offset.
-- `test_session_id_defaults_to_the_chat_id_and_keeps_the_sign` — chat `-7`
-  default is `tg--7`.
-- `test_a_persisted_session_wins_over_the_default`.
-- `test_start_new_session_increments_and_never_reuses` — base `tg-7` →
-  `tg-7-1` → `tg-7-2`; reload the same state file and the next is `-3`.
-- `test_generation_parsing_edge_cases` — persisted `tg-7-2` → `-3`; a
-  persisted value not matching `tg-<chat>-<digits>` (e.g. `custom-id`)
-  restarts at `-1` (document your chosen rule and test it).
-- `test_session_generation_persists_immediately_on_new`.
+- **Unit/state round-trip test** — `test_state_round_trips_offset_and_sessions`.
+  - **Call under test:** `store.save(State(offset=..., sessions={7: "tg-7-1"}))`
+    then a new `StateStore(path).load()`.
+  - **Setup:** fresh `tmp_path` state file.
+  - **Assert:** reloaded offset and int-keyed sessions match.
+- **Unit/state session test** —
+  `test_session_id_defaults_to_the_chat_id_and_keeps_the_sign`.
+  - **Call under test:** `StateStore(path).session_for(-7)`.
+  - **Setup:** fresh/missing state file.
+  - **Assert:** returns `"tg--7"`.
+- **Unit/state session test** — `test_a_persisted_session_wins_over_the_default`.
+  - **Call under test:** `store.session_for(7)`.
+  - **Setup:** state seeded/persisted with sessions `{7: "tg-7-custom"}`.
+  - **Assert:** returns `"tg-7-custom"`, not `tg-7`.
+- **Unit/state generation test** —
+  `test_start_new_session_increments_and_never_reuses`.
+  - **Call under test:** `store.start_new_session(7)` repeatedly; reload the
+    same state file in a new `StateStore` between calls as needed.
+  - **Setup:** fresh state, then persist/reload to simulate restart.
+  - **Assert:** `tg-7-1` -> `tg-7-2`, and after reload the next is `tg-7-3`.
+- **Unit/state generation test** — `test_generation_parsing_edge_cases`.
+  - **Call under test:** `store.start_new_session(7)`.
+  - **Setup:** persisted sessions `{7: "tg-7-2"}` -> next; persisted
+    `{7: "custom-id"}` -> next.
+  - **Assert:** `tg-7-3`; invalid/non-matching value restarts at `tg-7-1` (state
+    the chosen rule in the test).
+- **Bridge persistence test** — `test_session_generation_persists_immediately_on_new`.
+  - **Call under test:** `Bridge.run()` handling a `/new` update (or `StateStore`
+    `start_new_session` + `persist` if testing the store directly).
+  - **Setup:** real state file on `tmp_path`; inspect JSON immediately after the
+    command is handled.
+  - **Assert:** the file contains `"sessions": {"7": "tg-7-1"}` right away.
 
 ## Build it
 

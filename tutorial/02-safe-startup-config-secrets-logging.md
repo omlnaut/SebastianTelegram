@@ -163,64 +163,225 @@ replaces it with the bridge.
 
 ## Write these failing tests first
 
+### Create the importable skeleton first
+
+Add the following shells before writing the tests. Dummy bodies may be
+`raise NotImplementedError`, except constructors that tests need to instantiate
+(`Secret` can store its argument in `_value`; `Config` and the filter/formatter
+classes only need their declared fields/constructor accepted).
+
+`src/sebastian_telegram/secret.py`:
+
+```python
+REDACTED = "<redacted>"
+
+class Secret:
+    __slots__ = ("_value",)
+    def __init__(self, value: str) -> None:
+        self._value = value
+    def reveal(self) -> str:
+        raise NotImplementedError
+    def __repr__(self) -> str:
+        raise NotImplementedError
+    def __str__(self) -> str:
+        raise NotImplementedError
+    def __format__(self, spec: str) -> str:
+        raise NotImplementedError
+    # __eq__ and __hash__ if you want Config equality tests; add tests for them
+    # if you implement them.
+
+def scrub(text: str, secret: Secret | None) -> str:
+    raise NotImplementedError
+
+def scrub_exception(exc: BaseException, secret: Secret | None) -> str:
+    raise NotImplementedError
+```
+
+`src/sebastian_telegram/config.py`:
+
+```python
+class ConfigError(Exception):
+    pass
+
+@dataclass(frozen=True)
+class Config:
+    token: Secret
+    poll_timeout: int
+    api_base_url: str
+
+def load_config(env: Mapping[str, str] | None = None) -> Config:
+    raise NotImplementedError
+```
+
+The private helpers `_read_token`, `_parse_timeout` and the default-path helpers
+are not imported by tests; add them while implementing. Tests do import
+`Config`, `ConfigError`, and `load_config`.
+
+`src/sebastian_telegram/log.py`:
+
+```python
+def log_event(logger: logging.Logger, level: int, event: str, **fields: object) -> None:
+    raise NotImplementedError
+
+class RedactTokenFilter(logging.Filter):
+    def __init__(self, secret: Secret) -> None:
+        ...
+    def filter(self, record: logging.LogRecord) -> bool:
+        raise NotImplementedError
+
+class KeyValueFormatter(logging.Formatter):
+    def __init__(self, secret: Secret) -> None:
+        ...
+    def format(self, record: logging.LogRecord) -> str:
+        raise NotImplementedError
+
+def configure_logging(
+    secret: Secret,
+    *,
+    stream: object | None = None,
+    level: int = logging.INFO,
+) -> logging.Logger:
+    raise NotImplementedError
+```
+
+`src/sebastian_telegram/telegram.py`: change `BotApiClient`'s first argument
+from `str` to `Secret` (the URL must call `token.reveal()` when you implement
+it). Keep the existing `Update`, `TelegramError`, `Telegram`, `get_updates`,
+`send_message`, and `_to_update` shapes from Lesson 1.
+
+`src/sebastian_telegram/main.py`: add the async startup seam while keeping
+`cli()`:
+
+```python
+async def serve(env: Mapping[str, str] | None = None) -> None:
+    raise NotImplementedError
+
+def cli() -> None:
+    ...  # existing L1 placeholder; replace with startup handling
+```
+
+### Tests
+
+Each test below names the test type, the call under test, its setup, and the
+assertions:
+
 In `tests/test_config.py`:
 
-- `test_loads_token_poll_timeout_and_base_url` — a valid env produces a
-  `Config`; `config.token.reveal()` is the stripped token;
-  `poll_timeout`/`api_base_url` match (including defaults when unset).
-- `test_a_token_is_never_shown_by_repr_or_str` — `repr(config)`,
-  `str(config.token)`, and `f"{config.token}"` contain no token value, and
-  show `<redacted>`.
-- `test_missing_token_file_fails_loudly` — `ConfigError` mentioning the token
-  file.
-- `test_token_file_with_group_or_other_bits_fails_loudly` — parameterise
-  `0644`, `0640`, `0604`, `0602`; assert `ConfigError` mentions permissions and
-  `chmod 600`. `0600` and `0400` pass.
-- `test_empty_token_file_fails_loudly` — whitespace-only content raises.
-- `test_default_token_path_uses_home_and_xdg_config_home` — with only `HOME`,
-  resolves `$HOME/.config/sebastian-telegram/token`; with `XDG_CONFIG_HOME`
-  set, uses that instead.
-- `test_invalid_poll_timeout_fails_loudly` — `"abc"` and `"-1"` raise;
-  `"0"` is allowed.
-- `test_api_base_url_trailing_slash_is_tolerated_or_normalised` — decide and
-  pin your convention (reference strips trailing `/` in the adapter).
+- **Unit/config test** — `test_loads_token_poll_timeout_and_base_url`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** a temp token file (`0600`) and an env mapping with
+    `SEBASTIAN_TELEGRAM_TOKEN_FILE`; separate cases with
+    `POLL_TIMEOUT`/`API_BASE_URL` unset and set.
+  - **Assert:** returns a `Config`; `config.token.reveal()` is the stripped
+    token; timeout and base URL match the provided values, or their defaults
+    (`30`, `https://api.telegram.org`) when unset.
+- **Unit/config test** — `test_a_token_is_never_shown_by_repr_or_str`.
+  - **Call under test:** `repr(config)`, `str(config.token)`,
+    `f"{config.token}"`.
+  - **Setup:** a valid `Config` from `load_config(env=...)`.
+  - **Assert:** none of the rendered strings contain the token value, and each
+    contains `<redacted>`.
+- **Unit/config test** — `test_missing_token_file_fails_loudly`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** env pointing at a path that does not exist.
+  - **Assert:** raises `ConfigError` whose message mentions the token file path.
+- **Unit/config test** — `test_token_file_with_group_or_other_bits_fails_loudly`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** parameterise token file modes `0644`, `0640`, `0604`, `0602`,
+    plus passing cases `0600` and `0400`.
+  - **Assert:** bad modes raise `ConfigError` mentioning permissions and
+    `chmod 600`; `0600`/`0400` return a `Config`.
+- **Unit/config test** — `test_empty_token_file_fails_loudly`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** `0600` token file containing only whitespace.
+  - **Assert:** raises `ConfigError`.
+- **Unit/config test** — `test_default_token_path_uses_home_and_xdg_config_home`.
+  - **Call under test:** `load_config(env=...)` with no explicit token file.
+  - **Setup:** one case with only `HOME` and a token file at
+    `$HOME/.config/sebastian-telegram/token`; one with `XDG_CONFIG_HOME` set
+    and the token file under it.
+  - **Assert:** each resolves the expected default path and loads the token.
+- **Unit/config test** — `test_invalid_poll_timeout_fails_loudly`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** parameterise `SEBASTIAN_TELEGRAM_POLL_TIMEOUT` as `"abc"`,
+    `"-1"`, and `"0"`.
+  - **Assert:** `"abc"`/`"-1"` raise `ConfigError`; `"0"` returns
+    `poll_timeout == 0`.
+- **Unit/config test** — `test_api_base_url_trailing_slash_is_tolerated_or_normalised`.
+  - **Call under test:** `load_config(env=...)` / client URL building.
+  - **Setup:** env with `API_BASE_URL` ending in `/`.
+  - **Assert:** pin your convention (the reference strips the trailing slash in
+    the adapter).
 
 In `tests/test_logging.py`:
 
-- `test_secret_never_renders_its_value` — repr, str, f-string and
-  `format(secret, "")` all render `<redacted>`.
-- `test_scrub_removes_the_token_from_urls_and_exception_text` —
-  `scrub(f"https://.../bot{token}/getUpdates", secret)` contains no token.
-- `test_scrub_exception_has_one_structured_shape` —
-  `scrub_exception(ValueError("boom " + token), secret)` is
-  `"ValueError: boom <redacted>"`.
-- `test_log_lines_are_key_value_on_one_line` — configure logging to a
-  `StringIO`, log an event, assert `ts=`, `level=`, `event=`, field values and
-  exactly one trailing newline.
-- `test_token_is_redacted_from_log_lines` — a message embedding the token
-  comes out without it, even if the caller forgot to scrub.
-- `test_filter_redacts_records_logged_through_a_handler` — a handler with
-  `RedactTokenFilter` rewrites a record; the original record no longer carries
-  the token.
+- **Unit/secret test** — `test_secret_never_renders_its_value`.
+  - **Call under test:** `repr`, `str`, f-string, and `format(secret, "")` on
+    `Secret(token)`.
+  - **Setup:** one constructed `Secret` around a chosen token string.
+  - **Assert:** every rendering equals/contains `<redacted>` and never the
+    token.
+- **Unit/secret test** — `test_scrub_removes_the_token_from_urls_and_exception_text`.
+  - **Call under test:** `scrub(text, secret)`.
+  - **Setup:** text containing `https://.../bot<token>/getUpdates` and token
+    text.
+  - **Assert:** result contains no token and replaces it with `<redacted>`.
+- **Unit/secret test** — `test_scrub_exception_has_one_structured_shape`.
+  - **Call under test:** `scrub_exception(ValueError("boom " + token), secret)`.
+  - **Setup:** a `ValueError` whose message embeds the token.
+  - **Assert:** exactly `"ValueError: boom <redacted>"`.
+- **Unit/logging test** — `test_log_lines_are_key_value_on_one_line`.
+  - **Call under test:** `configure_logging(secret, stream=StringIO())` then
+    `log_event(...)`.
+  - **Setup:** a fresh `io.StringIO` stream and a logger from
+    `configure_logging`.
+  - **Assert:** output line contains `ts=`, `level=`, `event=`, the field
+    values, and exactly one trailing newline.
+- **Unit/logging test** — `test_token_is_redacted_from_log_lines`.
+  - **Call under test:** log an event/message embedding the token through the
+    configured logger.
+  - **Setup:** `configure_logging(secret, stream=StringIO())`.
+  - **Assert:** the token is absent from the captured line.
+- **Unit/logging test** — `test_filter_redacts_records_logged_through_a_handler`.
+  - **Call under test:** a logging handler with `RedactTokenFilter(secret)`
+    handling a `LogRecord` embedding the token.
+  - **Setup:** construct a handler/filter or use the configured logger with a
+    record whose message contains the token.
+  - **Assert:** the record message no longer contains the token after filtering.
 
-In `tests/test_telegram_adapter.py` (extending Lesson 1's tests):
+In `tests/test_telegram_adapter.py` (extending Lesson 1's HTTP-boundary
+`MockTransport` tests):
 
-- `test_transport_errors_never_leak_the_token_even_via_a_request_url` — make
-  the client/server return or raise an error whose text embeds the full URL;
-  assert the raised `TelegramError` contains no token.
-- `test_api_errors_are_scrubbed_too` — an `ok: false` description containing
-  the token is scrubbed before raising.
-- Update the Lesson 1 naive test to assert no URL/token leak instead of
-  expecting it.
+- **HTTP-boundary error test (`BotApiClient` + `MockTransport`)** —
+  `test_transport_errors_never_leak_the_token_even_via_a_request_url`.
+  - **Call under test:** `client.get_updates(...)` / `send_message(...)` where
+    the `MockTransport` handler raises a transport error carrying the full
+    request URL (e.g. `httpx.ConnectError(..., request=request)`).
+  - **Setup:** `BotApiClient(Secret(token), base_url,
+    client=AsyncClient(transport=MockTransport(handler)))`.
+  - **Assert:** the raised `TelegramError` contains no token.
+- **HTTP-boundary error test (`BotApiClient` + `MockTransport`)** —
+  `test_api_errors_are_scrubbed_too`.
+  - **Call under test:** `client.get_updates(...)` / `send_message(...)` with
+    an `ok: false` response whose `description` embeds the token.
+  - **Setup:** `MockTransport` returning the error envelope.
+  - **Assert:** the raised `TelegramError` message scrubs the token.
+- **Update of Lesson 1 test:** in the transport-error test, assert the token is
+  absent instead of expecting the URL/token in the error.
 
 In `tests/test_startup.py` (minimal for now; expanded in L12):
 
-- `test_cli_exits_non_zero_with_a_clear_message_on_misconfiguration` — run
-  `cli()` with a bad environment (missing token file), capture stderr, assert
-  `SystemExit(1)`, a message mentioning the token file, and no traceback.
+- **CLI boundary test** —
+  `test_cli_exits_non_zero_with_a_clear_message_on_misconfiguration`.
+  - **Call under test:** `cli()` with `os.environ` monkeypatched to a missing
+    token file (or a bad env).
+  - **Setup:** capture `sys.stderr`; run `cli()` once.
+  - **Assert:** `SystemExit` with code 1; stderr contains
+    `sebastian-telegram: <message>` mentioning the token file; no traceback.
 
-Run the tests; the new ones fail because `secret.py`, `log.py`, the validated
-config and the scrubbing do not exist yet.
+Run the tests; the new ones collect and fail inside their bodies
+(`NotImplementedError`/assertions) because the secret, logging, config and
+scrubbing behaviour is not implemented yet.
 
 ## Build it
 

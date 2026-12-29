@@ -152,8 +152,73 @@ stop reason reports `stop_reason = "aborted"`.
 
 ## Write these failing tests first
 
-Build a fake `pi` executable in `tests/bin/fake_pi.py` (a small Python script)
-driven by environment variables so tests describe one run declaratively:
+### Create the importable skeleton and test fixtures first
+
+Add the new config fields and the `pi` port shapes before writing the tests.
+As before, bodies stay dummy (`raise NotImplementedError`); constructors and
+dataclasses only need to accept/store the arguments tests pass.
+
+`src/sebastian_telegram/config.py`: extend `Config` with the two fields this
+lesson consumes, and keep `load_config` constructible (placeholder values are
+fine until you implement the parsing):
+
+```python
+@dataclass(frozen=True)
+class Config:
+    token: Secret
+    poll_timeout: int
+    api_base_url: str
+    vault_dir: Path
+    pi_bin: str
+```
+
+`src/sebastian_telegram/pi.py`:
+
+```python
+@dataclass(frozen=True)
+class TurnResult:
+    text: str
+    stop_reason: str
+    aborted: bool
+    exit_code: int
+    error_summary: str
+
+    @classmethod
+    def success(cls, text: str) -> "TurnResult":
+        raise NotImplementedError
+
+class TurnHandle(Protocol):
+    pid: int
+    process_group: int
+    async def result(self) -> TurnResult: ...
+    async def terminate(self, grace: float) -> None: ...
+
+class Pi(Protocol):
+    async def start(self, session_id: str, prompt: str) -> TurnHandle: ...
+
+class SubprocessPi:
+    def __init__(
+        self,
+        pi_bin: str,
+        cwd: os.PathLike[str] | str,
+        *,
+        secret: Secret | None = None,
+        env: dict[str, str] | None = None,
+    ) -> None:
+        ...  # accept/store arguments; no spawning yet
+
+    async def start(self, session_id: str, prompt: str) -> TurnHandle:
+        raise NotImplementedError
+```
+
+`SubprocessTurn` is the adapter's internal handle implementation; tests do not
+import it directly, so you can add it when you implement `start()`. The fake
+`pi` and fixture JSONL files below are test assets you create before the tests
+so the subprocess tests have a deterministic external system to run against.
+
+Build a fake `pi` executable in `tests/bin/fake_pi.py` (a small executable
+Python script) driven by environment variables so tests describe one run
+declaratively:
 
 - record argv, environment, pid and process group to a JSON file
   (`FAKE_PI_RECORD`);
@@ -175,41 +240,95 @@ Fixtures in `tests/fixtures/`:
 - `length.jsonl` — `stopReason=length` with thinking/text/toolCall.
 - `malformed.jsonl` — a non-JSON line between valid events.
 
-Tests in `tests/test_config.py`:
+### Tests
 
-- `test_vault_dir_defaults_to_home_vault_and_is_configurable` — with
-  `HOME=/tmp/home`, default is `/tmp/home/vault`; explicit
-  `SEBASTIAN_TELEGRAM_VAULT_DIR` wins.
-- `test_pi_bin_defaults_to_pi_and_is_configurable`.
+Each test below names the test type, the call under test, its setup, and the
+assertions:
 
-Tests (`tests/test_pi_adapter.py`):
+In `tests/test_config.py` (unit/config tests calling `load_config(env=...)`):
 
-- `test_final_text_is_the_last_assistant_message_without_thinking_or_tool_text`
-  — fixture `final_text` yields the exact final text.
-- `test_the_text_comes_from_the_last_message_end_never_from_deltas` — fixture
-  `delta_stream` yields `"authoritative final text"`, not the delta.
-- `test_a_length_stop_reason_reaches_the_bridge_without_thinking_or_tool_text`
-  — fixture `length` yields `"partial answer"`, `stop_reason == "length"`.
-- `test_an_error_stop_reason_is_reported_even_when_pi_exits_zero` — fixture
-  `error_stop`, exit 0, `stop_reason == "error"`.
-- `test_an_aborted_run_is_reported` — fixture `aborted` gives `aborted is True`.
-- `test_a_malformed_line_does_not_stop_parsing` — fixture `malformed` yields
-  `"survived"`.
-- `test_prompt_beginning_with_a_dash_arrives_as_text_not_an_option` — record
-  file argv contains `--`, then the prompt verbatim; also assert argv has
-  `--mode json -p --session-id <id>`.
-- `test_child_runs_in_its_own_process_group` — recorded pgrp equals recorded
-  pid (and differs from the test process's group).
-- `test_stderr_tail_is_kept_and_scrubbed` — feed stderr longer than the limit
-  with the token embedded; result's `error_summary` holds only the tail and no
-  token.
-- `test_token_never_reaches_pi_argv_or_environment` — pass a secret; neither
-  recorded argv nor env contains its value.
-- `test_missing_pi_binary_surfaces_as_a_failed_turn_not_a_hang` — point
-  `pi_bin` at a nonexistent path; `start()` raises `OSError` (do not hang).
-- `test_terminate_kills_the_whole_process_group` — long sleep + child process;
-  call `terminate(grace=0.5)`; assert child pid is dead, `result()` resolves
-  promptly, `aborted` true.
+- **Unit/config test** — `test_vault_dir_defaults_to_home_vault_and_is_configurable`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** env with `HOME=/tmp/home` and no vault override; second case
+    with `SEBASTIAN_TELEGRAM_VAULT_DIR` set.
+  - **Assert:** default is `/tmp/home/vault`; explicit value wins.
+- **Unit/config test** — `test_pi_bin_defaults_to_pi_and_is_configurable`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** env without `SEBASTIAN_TELEGRAM_PI_BIN`; second case with it set.
+  - **Assert:** default is `"pi"`; explicit value wins.
+
+Tests in `tests/test_pi_adapter.py` (`SubprocessPi` + fake `pi` subprocess):
+
+- **Subprocess integration test (`SubprocessPi` + fake `pi`)** —
+  `test_final_text_is_the_last_assistant_message_without_thinking_or_tool_text`.
+  - **Call under test:** `handle = await SubprocessPi(..., env={"FAKE_PI_FIXTURE":
+    <final_text>}).start(session_id, prompt)`; `result = await handle.result()`.
+  - **Setup:** fixture `final_text.jsonl`, fake `pi` exiting 0.
+  - **Assert:** `result.text` is the exact final text block, with `_this_` and
+    backticks intact; no thinking/tool text.
+- **Subprocess integration test** —
+  `test_the_text_comes_from_the_last_message_end_never_from_deltas`.
+  - **Call under test:** same `start()`/`result()` flow.
+  - **Setup:** fixture `delta_stream.jsonl`.
+  - **Assert:** `result.text == "authoritative final text"`, not the delta.
+- **Subprocess integration test** —
+  `test_a_length_stop_reason_reaches_the_bridge_without_thinking_or_tool_text`.
+  - **Call under test:** same `start()`/`result()` flow.
+  - **Setup:** fixture `length.jsonl`.
+  - **Assert:** `result.text == "partial answer"` and
+    `result.stop_reason == "length"`.
+- **Subprocess integration test** —
+  `test_an_error_stop_reason_is_reported_even_when_pi_exits_zero`.
+  - **Call under test:** same flow.
+  - **Setup:** fixture `error_stop.jsonl`, `FAKE_PI_EXIT=0`.
+  - **Assert:** `result.stop_reason == "error"` despite exit 0.
+- **Subprocess integration test** — `test_an_aborted_run_is_reported`.
+  - **Call under test:** same flow.
+  - **Setup:** fixture `aborted.jsonl`.
+  - **Assert:** `result.aborted is True`.
+- **Subprocess integration test** — `test_a_malformed_line_does_not_stop_parsing`.
+  - **Call under test:** same flow.
+  - **Setup:** fixture `malformed.jsonl` with a non-JSON line between valid
+    events.
+  - **Assert:** `result.text == "survived"`.
+- **Subprocess/argv test** —
+  `test_prompt_beginning_with_a_dash_arrives_as_text_not_an_option`.
+  - **Call under test:** `await SubprocessPi(...).start(session_id, "-prompt")`
+    and read `FAKE_PI_RECORD` JSON.
+  - **Setup:** fake `pi` recording argv; prompt begins with `-`.
+  - **Assert:** recorded argv contains `--mode json -p --session-id <id>` and
+    `--` followed by the prompt verbatim as the final element.
+- **Subprocess/process-group test** — `test_child_runs_in_its_own_process_group`.
+  - **Call under test:** `start()` against recording fake `pi`.
+  - **Setup:** fake `pi` records its pid and process group.
+  - **Assert:** recorded pgrp equals recorded pid and differs from the test
+    process's group.
+- **Subprocess/stderr test** — `test_stderr_tail_is_kept_and_scrubbed`.
+  - **Call under test:** `start()`/`result()` with a secret passed to
+    `SubprocessPi`.
+  - **Setup:** `FAKE_PI_STDERR` containing more than the 8 000-char limit with
+    the token embedded.
+  - **Assert:** `result.error_summary` contains only the tail and no token.
+- **Subprocess/secrets test** — `test_token_never_reaches_pi_argv_or_environment`.
+  - **Call under test:** `start()` with `secret=Secret(token)` and fake `pi`
+    recording argv/env.
+  - **Setup:** fake `pi` record file.
+  - **Assert:** neither recorded argv nor recorded environment contains the token
+    value.
+- **Subprocess failure test** —
+  `test_missing_pi_binary_surfaces_as_a_failed_turn_not_a_hang`.
+  - **Call under test:** `await SubprocessPi("/nonexistent/pi", ...).start(...)`.
+  - **Setup:** `pi_bin` points at a nonexistent path.
+  - **Assert:** `start()` raises `OSError` promptly (no hang).
+- **Subprocess termination test (`SubprocessPi` + fake `pi`)** —
+  `test_terminate_kills_the_whole_process_group`.
+  - **Call under test:** `handle = await pi.start(...)`, then
+    `await handle.terminate(grace=0.5)`, then `result = await handle.result()`.
+  - **Setup:** fake `pi` with `FAKE_PI_SLEEP` long enough to stay alive and a
+    spawned child process whose pid is written to `FAKE_PI_CHILD_PID`; wait
+    for the pid file before terminating.
+  - **Assert:** the child pid is dead, `result()` resolves promptly, and
+    `result.aborted is True`.
 
 ## Build it
 

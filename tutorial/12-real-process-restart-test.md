@@ -120,38 +120,110 @@ bridge process → `pi` subprocess → fixture output.
 
 ## Write these failing tests first
 
-`tests/test_startup.py`:
+### Create the test structure first
 
-- helper `env_for(tmp_path, token_mode=0o600, **overrides)` producing a valid
-  env; each test breaks one bit:
-- `test_a_missing_token_file_stops_the_service_before_it_polls` — `serve(env)`
-  raises `ConfigError` matching `"token file"`.
-- `test_a_loose_token_file_stops_the_service_before_it_polls` — mode 0644 →
-  `ConfigError` matching `"permission"`.
-- `test_an_invalid_allowlist_stops_the_service_before_it_polls` — `"42,nope"` →
-  `ConfigError`.
-- `test_an_unwritable_state_directory_stops_the_service_before_it_polls` —
-  state parent is a file → `ConfigError`.
-- `test_cli_exits_non_zero_with_a_clear_message_on_misconfiguration` — monkeypatch
-  `os.environ` (or call `cli` with env) with missing token; capture stderr;
-  SystemExit code 1; message mentions the token file; no traceback.
+There are no new production classes in this lesson, but the tests bind to the
+startup seam and the real-process entrypoint, so confirm these existing shapes
+before writing tests:
 
-`tests/test_service_restart.py`:
+- `src/sebastian_telegram/main.py`: `async def serve(env: Mapping[str, str] |
+  None = None) -> None` (accepts an explicit env mapping and raises
+  `ConfigError` before polling when configuration is bad), `build_service(...)`
+  (the only composition path), and `cli() -> None` (catches `ConfigError`,
+  prints `sebastian-telegram: <message>` to stderr, raises `SystemExit(1)`).
+- `src/sebastian_telegram/__main__.py`: calls `cli()`, so
+  `sys.executable -m sebastian_telegram` runs the same path as the console
+  script.
+- `tests/bin/fake_pi.py` (from L3) is executable with a working shebang (or
+  is invoked through a wrapper you also put in `service_env`); the fixtures
+  from L3 remain in `tests/fixtures/`.
+- `load_config(env)` and `ConfigError` are importable from
+  `sebastian_telegram.config`.
 
-- helper `FakeBotApi` (embedded threaded HTTP server) with `base_url`,
-  `add_message`, `answers`, `update_calls`, start/stop.
-- `service_env(tmp_path, base_url)` helper writing token file `600` and
-  constructing the env including `FAKE_PI_FIXTURE`, `FAKE_PI_RECORD`,
-  `SEBASTIAN_TELEGRAM_API_BASE_URL=base_url`, `SEBASTIAN_TELEGRAM_STATE_DIR` or
-  `_STATE_PATH`, `SEBASTIAN_TELEGRAM_PI_BIN` executable path, allowlist `7`,
-  poll timeout small (e.g. 1) so tests finish promptly.
-- `wait_for(predicate, timeout, description)` helper.
-- `test_a_sigkilled_bridge_is_back_within_ten_seconds_and_answers_the_next_message`
-  — the scenario above; assert restart budget, both answers, no token in log,
-  `event=turn_start`, `chat=7`, `session=tg-7`.
-- Optional: `test_the_bridge_answers_a_message_over_real_http` as a smaller
-  first failing version before adding kill/restart (helps you isolate the
-  harness from the restart assertion).
+Create these test helpers before the tests (they are test assets):
+
+- `tests/test_startup.py`: `env_for(tmp_path, token_mode=0o600, **overrides)
+  -> dict[str, str]` producing one valid env; each test breaks exactly one bit.
+- `tests/test_service_restart.py`: embedded threaded HTTP server
+  `FakeBotApi` using `http.server.ThreadingHTTPServer` on `127.0.0.1:0`, with
+  `base_url`, `add_message(chat_id, text, message_id)`, `answers`,
+  `update_calls`, and start/stop (cleanup calls `shutdown()` +
+  `server_close()`).
+- `service_env(tmp_path, base_url) -> dict[str, str]`: writes a token file
+  mode `600` with token `123:abc`; sets `FAKE_PI_FIXTURE`,
+  `FAKE_PI_RECORD`, `SEBASTIAN_TELEGRAM_API_BASE_URL=base_url`,
+  `SEBASTIAN_TELEGRAM_STATE_DIR` or `_STATE_PATH`,
+  `SEBASTIAN_TELEGRAM_PI_BIN` to the executable fake `pi`, allowlist `7`, and a
+  small poll timeout (e.g. `1`).
+- `wait_for(predicate, timeout, description)` polling with short sleeps and a
+  useful timeout failure message.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+In `tests/test_startup.py` (startup-seam tests: real `serve()`/`cli()` called
+in-process with an explicit env; no subprocess):
+
+- **Startup seam test (`serve`)** —
+  `test_a_missing_token_file_stops_the_service_before_it_polls`.
+  - **Call under test:** `await serve(env)` (or `asyncio.run(serve(env))`).
+  - **Setup:** `env_for(tmp_path)` with the token file path removed/missing.
+  - **Assert:** raises `ConfigError` matching `"token file"`; no `getUpdates`
+    is attempted.
+- **Startup seam test (`serve`)** —
+  `test_a_loose_token_file_stops_the_service_before_it_polls`.
+  - **Call under test:** `await serve(env)`.
+  - **Setup:** `env_for(tmp_path, token_mode=0o644)`.
+  - **Assert:** raises `ConfigError` matching `"permission"`.
+- **Startup seam test (`serve`)** —
+  `test_an_invalid_allowlist_stops_the_service_before_it_polls`.
+  - **Call under test:** `await serve(env)`.
+  - **Setup:** `env_for(..., SEBASTIAN_TELEGRAM_ALLOWLIST="42,nope")`.
+  - **Assert:** raises `ConfigError`.
+- **Startup seam test (`serve`)** —
+  `test_an_unwritable_state_directory_stops_the_service_before_it_polls`.
+  - **Call under test:** `await serve(env)`.
+  - **Setup:** `env_for` with the state parent path pointing at a regular file.
+  - **Assert:** raises `ConfigError`.
+- **CLI boundary test (`cli`)** —
+  `test_cli_exits_non_zero_with_a_clear_message_on_misconfiguration`.
+  - **Call under test:** `cli()` with `os.environ` monkeypatched to a missing
+    token file (or equivalent bad env).
+  - **Setup:** capture `sys.stderr`.
+  - **Assert:** raises `SystemExit` code 1; stderr has `sebastian-telegram:`
+    message mentioning the token file; no `Traceback`.
+
+In `tests/test_service_restart.py` (real-process integration test: starts
+`python -m sebastian_telegram` against the local threaded fake Bot API and
+fake `pi` subprocess; real sockets/processes/state file):
+
+- **Real-process integration test** —
+  `test_a_sigkilled_bridge_is_back_within_ten_seconds_and_answers_the_next_message`.
+  - **Call under test:** process 1 = `subprocess.Popen([sys.executable, "-m",
+    "sebastian_telegram"], cwd=ROOT, env=service_env(...),
+    stdin=DEVNULL, stdout=log, stderr=log, start_new_session=True)`; after
+    SIGKILL, process 2 with the same env/state/log file.
+  - **Setup:** `FakeBotApi` + `service_env` with shared temp state and
+    `FAKE_PI_FIXTURE=final_text.jsonl`; wait for process 1 to make **two**
+    `getUpdates` calls (startup backlog drain + first serving poll) before
+    adding message `hello` id 41; wait for one answer; `first.kill()` (SIGKILL)
+    and wait; wait the restart budget (5 s, or L13's parsed `RestartSec`; assert
+    <=10 s); start process 2; wait for its poll; add message id 42; wait for a
+    second answer.
+  - **Assert:** first answer `text == "The answer is _this_ and `that_."` and
+    `reply_to_message_id == 41`; second answer has same expected text and
+    `reply_to_message_id == 42`; kill-to-second-answer elapsed `<= 10 s`; log
+    contains no token, contains `event=turn_start`, `chat=7`, and
+    `session=tg-7`.
+- **Real-process integration test (optional smaller harness check)** —
+  `test_the_bridge_answers_a_message_over_real_http`.
+  - **Call under test:** one `python -m sebastian_telegram` process against
+    `FakeBotApi`.
+  - **Setup:** `service_env` with `final_text.jsonl`; wait for two
+    `getUpdates` calls; add message; wait for answer.
+  - **Assert:** answer text/reply id are correct and the log contains no token.
 
 Once L13 writes the systemd unit, change the sleep to parse `RestartSec` from
 `deploy/systemd/sebastian-telegram.service` (via a small unit-reading helper)

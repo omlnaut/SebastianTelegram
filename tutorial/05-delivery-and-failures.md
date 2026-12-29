@@ -107,54 +107,207 @@ are `.md` only as a filename/type; their bytes are the model's text untouched.
 
 ## Write these failing tests first
 
-Extend `tests/fakes.py` with `FakeClock`, whose `now()` returns a fixed wall
-value that tests choose, so filename assertions are deterministic.
+### Create the importable skeleton and fakes first
 
-In `tests/test_bridge.py`:
+Add the clock port, the delivery helper names, and the document method shape
+before writing the tests. Keep bodies dummy (`raise NotImplementedError`).
 
-- `test_a_3_000_character_answer_arrives_as_a_message_not_a_file` — 3 000-char
-  result; one `send_message`, no document.
-- `test_the_3_500_character_threshold_decides_message_or_document` —
-  parameterise around the boundary: 3 500 → message; 3 501 → document.
-- `test_a_long_answer_arrives_as_a_markdown_document_with_no_truncated_bytes`
-  — e.g. 6 000 chars of varied Unicode; assert document `filename` matches
-  `tg-7-<stamp>.md`, `data == text.encode("utf-8")` exactly, content type,
-  `reply_to`, no `send_message`.
-- `test_a_length_stop_reason_posts_the_partial_text_with_a_truncation_warning`
-  — result `("partial answer", "length", False, 0, "")` → message equals
-  `"partial answer\n\n⚠️ output truncated: ..."`; log `turn_done` has
-  `truncated=true`.
-- `test_a_long_length_truncated_answer_arrives_as_a_document_carrying_the_warning`
-  — > 3 500-char partial with `length` → document containing partial + warning.
-- `test_an_error_stop_reason_is_a_failure_even_though_pi_exits_zero` — result
-  `("partial out", "error", False, 0, "provider blew up")` → notice contains
-  `turn failed (exit 0, error): provider blew up`, does **not** contain
-  `partial out`.
-- `test_an_aborted_response_withholds_partial_output_and_posts_a_notice` —
-  result aborted with text → notice only, no partial text.
-- `test_a_non_zero_exit_withholds_partial_output_even_with_a_stop_reason` —
-  exit 1 + `stop_reason="error"` → notice only; notice includes exit 1.
-- `test_a_failed_turn_posts_a_notice_and_the_next_message_still_runs` (from L4,
+`src/sebastian_telegram/clock.py`:
+
+```python
+class Clock(Protocol):
+    def now(self) -> float: ...
+
+class SystemClock:
+    def now(self) -> float:
+        raise NotImplementedError
+```
+
+`src/sebastian_telegram/bridge.py`: extend `Bridge.__init__` with the clock port
+and expose the pure helpers the lesson's “Build it” section names:
+
+```python
+_MAX_MESSAGE_CHARS = 3500
+_FAILED_STOP_REASONS = frozenset({"error", "aborted", "none"})
+_NOTICE_TAIL_LIMIT = 300
+
+def answer_filename(chat_id: int, completed_at: float) -> str:
+    raise NotImplementedError
+
+def failure_notice(result: TurnResult) -> str:
+    raise NotImplementedError
+
+def truncation_warning(stop_reason: str) -> str:
+    raise NotImplementedError
+
+def _failed(result: TurnResult) -> bool:
+    raise NotImplementedError
+
+class Bridge:
+    def __init__(
+        self,
+        config: Config,
+        telegram: Telegram,
+        pi: Pi,
+        clock: Clock,
+        logger: logging.Logger,
+    ) -> None:
+        ...
+```
+
+`src/sebastian_telegram/main.py`: extend the composition helper with the clock
+override:
+
+```python
+def build_service(
+    config: Config,
+    logger: logging.Logger,
+    *,
+    telegram: Telegram | None = None,
+    pi: Pi | None = None,
+    clock: Clock | None = None,
+) -> Bridge:
+    raise NotImplementedError
+```
+
+`src/sebastian_telegram/telegram.py`: add `send_document` to both the
+`Telegram` Protocol and `BotApiClient`:
+
+```python
+async def send_document(
+    self,
+    chat_id: int,
+    filename: str,
+    data: bytes,
+    reply_to: int | None = None,
+) -> None: ...
+```
+
+The private `_call` parameters for form/files data are implementation details;
+no test imports `_call` directly.
+
+Extend the test doubles in `tests/fakes.py` before the tests:
+
+- `FakeClock` — `now()` returns a fixed wall value that tests choose (e.g. a
+  `wall` attribute), so filename assertions are deterministic.
+- `FakeTelegram` — add `documents` records with fields `chat_id`, `filename`,
+  `data`, `content_type`, and `reply_to`, filled by `send_document(...)`.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+In `tests/test_bridge.py` (bridge integration tests: real `Bridge` + in-memory
+`FakeTelegram`/`FakePi`/`FakeClock`, no HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_a_3_000_character_answer_arrives_as_a_message_not_a_file`.
+  - **Call under test:** run `Bridge.run()` with one allowlisted update whose
+    `FakePi` result is a 3 000-character string.
+  - **Setup:** `FakePi` returns `TurnResult.success("x" * 3000)`;
+    `FakeClock` fixed.
+  - **Assert:** exactly one `FakeTelegram.sent` message containing the text;
+    `FakeTelegram.documents` is empty.
+- **Bridge integration test** —
+  `test_the_3_500_character_threshold_decides_message_or_document`.
+  - **Call under test:** run `Bridge.run()` once per boundary length.
+  - **Setup:** parameterise answer lengths 3 500 and 3 501; `FakeClock` fixed.
+  - **Assert:** 3 500 → one `send_message`, no document; 3 501 → one
+    `send_document`, no message.
+- **Bridge integration test** —
+  `test_a_long_answer_arrives_as_a_markdown_document_with_no_truncated_bytes`.
+  - **Call under test:** run `Bridge.run()` with a ~6 000-character answer of
+    varied Unicode.
+  - **Setup:** fixed `FakeClock.wall`; answer text in `TurnResult.success`.
+  - **Assert:** one document with `filename` matching
+    `tg-7-<UTC stamp>.md`, `data == text.encode("utf-8")` exactly,
+    `content_type == "text/markdown"`, `reply_to` the update's message id, and
+    no `send_message`.
+- **Bridge integration test** —
+  `test_a_length_stop_reason_posts_the_partial_text_with_a_truncation_warning`.
+  - **Call under test:** run `Bridge.run()` with result
+    `TurnResult("partial answer", "length", False, 0, "")`.
+  - **Setup:** one allowlisted update; logger capturing events.
+  - **Assert:** message equals
+    `"partial answer\n\n⚠️ output truncated: the assistant hit the length limit, so this answer is incomplete."`;
+    log `turn_done` has `truncated=true`.
+- **Bridge integration test** —
+  `test_a_long_length_truncated_answer_arrives_as_a_document_carrying_the_warning`.
+  - **Call under test:** run `Bridge.run()` with a >3 500-character partial
+    and `stop_reason="length"`.
+  - **Setup:** fixed clock; long partial result.
+  - **Assert:** one document whose bytes contain both the partial text and the
+    truncation warning.
+- **Bridge integration test** —
+  `test_an_error_stop_reason_is_a_failure_even_though_pi_exits_zero`.
+  - **Call under test:** run `Bridge.run()` with result
+    `TurnResult("partial out", "error", False, 0, "provider blew up")`.
+  - **Setup:** one allowlisted update.
+  - **Assert:** sent notice contains
+    `turn failed (exit 0, error): provider blew up` and does **not** contain
+    `partial out`.
+- **Bridge integration test** —
+  `test_an_aborted_response_withholds_partial_output_and_posts_a_notice`.
+  - **Call under test:** run `Bridge.run()` with an aborted result carrying
+    text.
+  - **Setup:** `TurnResult("partial", "aborted", True, 0, "")`.
+  - **Assert:** notice only; the partial text is absent from all sends.
+- **Bridge integration test** —
+  `test_a_non_zero_exit_withholds_partial_output_even_with_a_stop_reason`.
+  - **Call under test:** run `Bridge.run()` with `exit_code=1` and
+    `stop_reason="error"`.
+  - **Setup:** result with partial text.
+  - **Assert:** notice only; notice includes exit 1; no partial text sent.
+- **Bridge integration test** —
+  `test_a_failed_turn_posts_a_notice_and_the_next_message_still_runs` (from L4,
   now with exact notice shape).
-- `test_the_failure_notice_tail_is_bounded_and_scrubbed` — long stderr tail
-  truncated to ≤300 chars with `...`; token in stderr absent from notice.
+  - **Call under test:** run `Bridge.run()` with a failing then succeeding
+    message.
+  - **Setup:** first `FakePi` result is a failed `TurnResult`, second succeeds.
+  - **Assert:** first gets the exact failure notice; second is still answered.
+- **Bridge integration/notice test** —
+  `test_the_failure_notice_tail_is_bounded_and_scrubbed`.
+  - **Call under test:** run `Bridge.run()` with a failed result whose
+    `error_summary` is long and contains the configured token.
+  - **Setup:** `Config.token` is a `Secret(token)`; `error_summary` includes
+    repeated token text.
+  - **Assert:** sent notice's tail is bounded to ≤300 chars with `...` when cut,
+    and the token does not appear.
 
-In `tests/test_pi_adapter.py`:
+In `tests/test_pi_adapter.py` (subprocess integration tests already built in
+L3; keep them green):
 
-- `test_a_length_stop_reason_reaches_the_bridge_without_thinking_or_tool_text`
-  — `length.jsonl` yields text `"partial answer"`, `stop_reason == "length"`.
-- `test_the_text_comes_from_the_last_message_end_never_from_deltas` —
-  `delta_stream.jsonl`.
+- **Subprocess integration test** —
+  `test_a_length_stop_reason_reaches_the_bridge_without_thinking_or_tool_text`.
+  - **Call under test:** `handle.result()` from `SubprocessPi.start()`.
+  - **Setup:** `length.jsonl` fixture.
+  - **Assert:** text `"partial answer"`, `stop_reason == "length"`.
+- **Subprocess integration test** —
+  `test_the_text_comes_from_the_last_message_end_never_from_deltas`.
+  - **Call under test:** same flow.
+  - **Setup:** `delta_stream.jsonl`.
+  - **Assert:** authoritative final text, never the delta text.
 
-In `tests/test_telegram_adapter.py` (now adding the upload method):
+In `tests/test_telegram_adapter.py` (HTTP-boundary `BotApiClient` +
+`MockTransport` tests):
 
-- `test_send_message_carries_no_parse_mode` — the JSON body has exactly
-  `chat_id`, `text` and optional `reply_to_message_id`.
-- `test_send_document_uploads_the_exact_bytes` — multipart form fields
-  `chat_id` and optional `reply_to_message_id`, and a `document` part with the
-  filename, exact bytes and content type `text/markdown`; `httpx` sends
-  multipart when you pass `files={"document": (filename, data,
-  "text/markdown")}` alongside `data=form`.
+- **HTTP-boundary request test** — `test_send_message_carries_no_parse_mode`.
+  - **Call under test:** `await client.send_message(chat_id=..., text=...,
+    reply_to=...)`.
+  - **Setup:** recording `MockTransport` returning an `ok: true` payload.
+  - **Assert:** recorded JSON body has exactly `chat_id`, `text` and optional
+    `reply_to_message_id`; no `parse_mode`.
+- **HTTP-boundary multipart request test** —
+  `test_send_document_uploads_the_exact_bytes`.
+  - **Call under test:** `await client.send_document(chat_id=..., filename=...,
+    data=b"...", reply_to=...)`.
+  - **Setup:** recording `MockTransport` returning `ok: true`.
+  - **Assert:** request is multipart; form fields `chat_id` and optional
+    `reply_to_message_id`; `document` part has the filename, exact bytes and
+    content type `text/markdown`. (`httpx` sends multipart when you pass
+    `files={"document": (filename, data, "text/markdown")}` alongside
+    `data=form`.)
 
 ## Build it
 

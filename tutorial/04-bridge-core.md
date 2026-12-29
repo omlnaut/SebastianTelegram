@@ -137,67 +137,176 @@ In this lesson handling is sequential; L8 changes that to dispatch tasks.
 
 ## Write these failing tests first
 
-First extend `tests/test_config.py`:
+### Create the importable skeleton and fakes first
 
-- `test_allowlist_parses_comma_separated_ints` — `"7, -100123 ,42"` →
-  `frozenset({7, -100123, 42})`.
-- `test_missing_or_empty_allowlist_fails_loudly` — missing, `""`, `"  "`.
-- `test_allowlist_rejects_empty_entries_and_non_integers` — `"42,,43"`,
-  `"42,nope"`.
+Add the new model/config field, the bridge shell, and the composition helper
+before writing the tests. Keep method bodies dummy (`raise NotImplementedError`)
+and constructors only storing/accepting arguments.
 
-In `tests/test_telegram_adapter.py`, extend the adapter coverage:
+`src/sebastian_telegram/telegram.py`: add `from_bot: bool` to `Update` (tests
+pass it by keyword; reference field order is `update_id, chat_id, message_id,
+from_bot, text`). `_to_update` remains the mapping function you extend.
 
-- `test_update_model_maps_from_bot_with_default_false` — record a real
-  bot-sender payload and a payload without `message.from`; `_to_update` maps
-  `raw["message"]["from"]["is_bot"]` to `from_bot`, defaulting to `False` and
-  never crashing.
+`src/sebastian_telegram/config.py`: add `allowlist: frozenset[int]` to `Config`
+and keep `load_config` constructible with placeholder values until you
+implement parsing.
 
-In `tests/test_bridge.py`, create fakes in `tests/fakes.py`:
+`src/sebastian_telegram/bridge.py`:
 
-- `FakeTelegram` — records `sent` messages (chat_id, text, reply_to) and
-  `offsets`; has a queue of poll responses (`queue_updates`); optional
-  `fail_polls` to raise `TelegramError` from `get_updates`, and optional
-  `fail_sends` to raise `TelegramError` from `send_message`; `get_updates`
+```python
+class Bridge:
+    def __init__(
+        self,
+        config: Config,
+        telegram: Telegram,
+        pi: Pi,
+        logger: logging.Logger,
+    ) -> None:
+        ...  # accept/store arguments; no polling yet
+
+    async def run(self) -> None:
+        raise NotImplementedError
+
+    async def handle_update(self, update: Update) -> None:
+        raise NotImplementedError
+```
+
+The internal helpers (`_poll`, `_is_for_us`, `_run_turn`) are not imported by
+tests; add them while implementing. `Bridge.run()` is the long-lived task the
+test helper starts and cancels.
+
+`src/sebastian_telegram/main.py`:
+
+```python
+def build_service(
+    config: Config,
+    logger: logging.Logger,
+    *,
+    telegram: Telegram | None = None,
+    pi: Pi | None = None,
+) -> Bridge:
+    raise NotImplementedError
+
+async def serve(env: Mapping[str, str] | None = None) -> None:
+    ...  # existing L2 stub; wire through build_service when implementing
+```
+
+Create the test doubles in `tests/fakes.py` before the bridge tests (they are
+test assets, not production stubs):
+
+- `FakeTelegram` — records `sent` messages (each has `chat_id`, `text`,
+  `reply_to`) and `offsets`; `queue_updates(batch)` queues poll responses;
+  optional `fail_polls` raises `TelegramError` from `get_updates`, and optional
+  `fail_sends` raises `TelegramError` from `send_message`; `get_updates`
   returns queued batches in order, otherwise yields to the event loop
   (`await asyncio.sleep(0)`) and returns `[]`. Later lessons extend the fake
   when they need documents, reactions or gates.
-- `FakePi` — records `started` turns (session_id, prompt), returns handles with
-  a configurable `TurnResult`; default `TurnResult.success("ok")`. Later
-  lessons add gates, hold/release, active tracking and failure injection.
+- `FakePi` — records `started` turns (each has `session_id`, `prompt`), returns
+  handles whose `result()` yields a configurable `TurnResult`; default
+  `TurnResult.success("ok")`. Later lessons add gates, hold/release, active
+  tracking and failure injection.
 - Helper `update(...)` building an `Update` with auto-incrementing ids.
 - Helper to run the bridge for a scenario: start `bridge.run()` as a task, feed
   poll batches, wait until sent messages appear, then cancel and await it.
 
-Tests:
+### Tests
 
-- `test_allowlisted_message_is_answered_plainly_as_a_reply` — one update from
-  allowlisted chat with `text="hello"`; `FakePi.started` has
-  `session_id="tg-7"`, `prompt="hello"`; `FakeTelegram.sent[0]` has
-  `chat_id=7`, `text="ok"`, `reply_to=<message_id>`.
-- `test_message_from_a_chat_off_the_allowlist_is_ignored` — no pi start, no
-  send, no log of message text.
-- `test_non_text_empty_and_bot_messages_are_ignored_without_crashing` —
-  parameterise `text=None`, `text="   "`, `from_bot=True`, `chat_id=None`; no
-  send/start.
-- `test_two_messages_in_one_chat_continue_one_session` — two updates on the
-  same allowlisted chat both start with `tg-7`.
-- `test_a_failed_turn_posts_a_notice_and_the_next_message_still_runs` — first
-  result `TurnResult("partial", "error", False, 1, "boom")`; notice is sent
-  and does not contain `"partial"`; second message still answered.
-- `test_a_terminal_poll_failure_is_logged_and_the_loop_keeps_polling` —
-  `FakeTelegram.fail_polls` raises `TelegramError` once; a `poll_failed` line
-  is logged and a later update is handled.
-- `test_transport_failure_between_turns_does_not_wedge_the_chat` — a
-  `send_message` failure is logged, and later updates still poll.
-- `test_the_answer_carries_no_parse_mode` — verified in the adapter test from
-  L1; the bridge just calls `send_message`.
-- `test_first_start_answers_a_pre_existing_update_for_now` — documents the
-  current weakness: with no offset, a queued backlog update is answered. In L7
-  you flip this expectation as you add backlog discard. (Writing it now makes
-  the L7 change visible.)
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
 
-Run `pytest`; the bridge core tests fail because `bridge.py` and the loop do
-not exist yet.
+In `tests/test_config.py` (unit/config tests calling `load_config(env=...)`):
+
+- **Unit/config test** — `test_allowlist_parses_comma_separated_ints`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** valid env with `SEBASTIAN_TELEGRAM_ALLOWLIST="7, -100123 ,42"`.
+  - **Assert:** `config.allowlist == frozenset({7, -100123, 42})`.
+- **Unit/config test** — `test_missing_or_empty_allowlist_fails_loudly`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** parameterise missing key, `""`, and `"  "`.
+  - **Assert:** each raises `ConfigError`.
+- **Unit/config test** — `test_allowlist_rejects_empty_entries_and_non_integers`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** parameterise `"42,,43"` and `"42,nope"`.
+  - **Assert:** each raises `ConfigError`.
+
+In `tests/test_telegram_adapter.py` (unit/mapping test of `_to_update`):
+
+- **Unit/mapping test (no HTTP)** —
+  `test_update_model_maps_from_bot_with_default_false`.
+  - **Call under test:** `_to_update(raw)`.
+  - **Setup:** a recorded raw payload from a bot sender
+    (`raw["message"]["from"]["is_bot"] == True`) and one with no
+    `message.from`.
+  - **Assert:** `from_bot` is `True`/`False` respectively, the default is
+    `False`, and neither call crashes.
+
+In `tests/test_bridge.py` (bridge integration tests: real `Bridge` + in-memory
+`FakeTelegram`/`FakePi`, no HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_allowlisted_message_is_answered_plainly_as_a_reply`.
+  - **Call under test:** run `Bridge.run()` with one queued update from
+    allowlisted chat (`text="hello"`), then wait for the send and cancel.
+  - **Setup:** `FakeTelegram` queued with the update; `FakePi` default
+    `TurnResult.success("ok")`; config allowlist contains chat 7.
+  - **Assert:** `FakePi.started[0]` has `session_id="tg-7"` and
+    `prompt="hello"`; `FakeTelegram.sent[0]` has `chat_id=7`, `text="ok"`,
+    `reply_to=<message_id>`.
+- **Bridge integration test** —
+  `test_message_from_a_chat_off_the_allowlist_is_ignored`.
+  - **Call under test:** run `Bridge.run()` with an update from a chat not in
+    the allowlist.
+  - **Setup:** allowlist only chat 7; update from chat 99.
+  - **Assert:** no `FakePi` starts, no `FakeTelegram` sends, and no log line
+    contains the message text.
+- **Bridge integration test** —
+  `test_non_text_empty_and_bot_messages_are_ignored_without_crashing`.
+  - **Call under test:** run `Bridge.run()` for each parameterised update.
+  - **Setup:** allowlisted chat; parameterise `text=None`, `text="   "`,
+    `from_bot=True`, `chat_id=None`.
+  - **Assert:** no send and no pi start; the loop keeps polling without crashing.
+- **Bridge integration test** — `test_two_messages_in_one_chat_continue_one_session`.
+  - **Call under test:** run `Bridge.run()` with two updates for the same
+    allowlisted chat.
+  - **Setup:** both updates in queued batches, sequential handling.
+  - **Assert:** both `FakePi.started` entries use `session_id="tg-7"`.
+- **Bridge integration test** —
+  `test_a_failed_turn_posts_a_notice_and_the_next_message_still_runs`.
+  - **Call under test:** run `Bridge.run()` with two messages.
+  - **Setup:** `FakePi` first returns
+    `TurnResult("partial", "error", False, 1, "boom")`, second succeeds.
+  - **Assert:** a failure notice is sent for the first update and does not
+    contain `"partial"`; the second message is still answered.
+- **Bridge integration/logging test** —
+  `test_a_terminal_poll_failure_is_logged_and_the_loop_keeps_polling`.
+  - **Call under test:** run `Bridge.run()`; `FakeTelegram.fail_polls` raises
+    `TelegramError` once, then a later update arrives.
+  - **Setup:** caplog/list logger capturing structured log events.
+  - **Assert:** one `poll_failed` line is logged and the later update is
+    handled.
+- **Bridge integration test** —
+  `test_transport_failure_between_turns_does_not_wedge_the_chat`.
+  - **Call under test:** run `Bridge.run()`; `FakeTelegram.fail_sends` raises
+    on one send, then a later update is queued.
+  - **Setup:** failing send followed by a successful message.
+  - **Assert:** the send failure is logged and later updates still poll and get
+    handled.
+- **Adapter contract test (no bridge)** — `test_the_answer_carries_no_parse_mode`.
+  - **Call under test:** `BotApiClient.send_message(...)` through
+    `MockTransport`.
+  - **Setup:** L1's recording handler returning `{"ok": True, "result": ...}`.
+  - **Assert:** request JSON has no `parse_mode` (this is already the L1
+    adapter assertion; the bridge test just checks it calls `send_message`).
+- **Bridge integration test (documents current weakness)** —
+  `test_first_start_answers_a_pre_existing_update_for_now`.
+  - **Call under test:** run `Bridge.run()` starting with an in-memory
+    `offset=None` and a queued backlog update.
+  - **Setup:** `FakeTelegram` queued with one update before the bridge polls.
+  - **Assert:** for now the update is answered (you flip this expectation in
+    L7 when you add backlog discard).
+
+Run `pytest`; the tests collect and fail inside their bodies because the bridge
+behaviour and loop are not implemented yet.
 
 ## Build it
 

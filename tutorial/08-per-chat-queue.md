@@ -128,51 +128,167 @@ start stamp `/status` needs.
 
 ## Write these failing tests first
 
-Extend `tests/fakes.py`:
+### Create the importable skeleton and fakes first
+
+Add the reaction method shape and the scheduler shells before writing the
+tests. Keep bodies dummy (`raise NotImplementedError`) and constructors only
+storing/accepting arguments.
+
+`src/sebastian_telegram/telegram.py`: add `set_reaction` to the `Telegram`
+Protocol and `BotApiClient`:
+
+```python
+async def set_reaction(self, chat_id: int, message_id: int, emoji: str) -> None: ...
+```
+
+`src/sebastian_telegram/scheduler.py`:
+
+```python
+HOURGLASS = "⏳"
+EYES = "👀"
+QUEUED_PREFIX = "sent while you were working: "
+
+def frame_prompt(text: str, *, queued: bool) -> str:
+    raise NotImplementedError
+
+@dataclass
+class QueuedMessage:
+    update: Update
+    prompt: str
+    queued: bool
+    done: asyncio.Future[Exception | None]
+    marked: asyncio.Event = field(default_factory=asyncio.Event)
+
+class Turn:
+    pass  # empty marker in L8; fields arrive in L10/L11
+
+class Scheduler:
+    def __init__(
+        self,
+        telegram: Telegram,
+        logger: logging.Logger,
+        run_message: Callable[[Update, str], Awaitable[None]],
+        *,
+        secret: Secret | None = None,
+    ) -> None:
+        ...  # accept/store; creates no workers yet
+
+    async def submit(self, update: Update) -> None:
+        raise NotImplementedError
+
+    async def react(self, update: Update, emoji: str) -> None:
+        raise NotImplementedError
+```
+
+`_ChatWorker` and the `_workers: dict[int, _ChatWorker]` map are internal, but
+the drained-worker test may inspect `scheduler._workers[chat].task`; if you
+keep that map internal, expose enough observable behaviour to test the same
+property through a second submit. `Bridge._run_turn` keeps its `(update,
+prompt)` signature in this lesson; `Bridge` constructs the scheduler internally.
+
+Extend the test doubles in `tests/fakes.py` before the tests:
 
 - `FakePi` gains per-session active tracking (`max_active_by_session`),
-  `hold(count)`/`release(index)`/`release_all()` gates, `wait_for_starts(count)`,
-  and a `fail_next` queue of exceptions raised from `start()`.
-- `FakeTelegram.set_reaction` appends `(chat_id, message_id, emoji)` and yields
-  (`await asyncio.sleep(0)`) so interleavings are honest; optional
-  `reaction_error` to test best-effort.
+  `hold(count)`/`release(index)`/`release_all()` gates,
+  `wait_for_starts(count)`, and a `fail_next` queue of exceptions raised from
+  `start()`.
+- `FakeTelegram.set_reaction` appends `(chat_id, message_id, emoji)` to
+  `reactions` and yields (`await asyncio.sleep(0)`) so interleavings are honest;
+  optional `reaction_error` raises from `set_reaction` to test best-effort.
 
-In `tests/test_telegram_adapter.py`:
+### Tests
 
-- `test_set_reaction_sends_one_emoji` — exact payload shape above; no token
-  leak in errors.
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
 
-Tests in `tests/test_bridge.py`:
+In `tests/test_telegram_adapter.py` (HTTP-boundary `BotApiClient` +
+`MockTransport`):
 
-- `test_a_second_message_arrives_while_the_first_is_running` style tests: hold
-  turn 1 open; submit message 2; assert message 2 is queued (⏳ reaction), not
-  started, then release turn 1 and assert order, prompts and answers.
-- `test_two_messages_in_one_chat_never_run_two_pi_processes_at_once` — with
-  gates or `max_active_by_session`, assert maximum active per session is 1,
-  and both prompts are delivered in order.
-- `test_a_queued_message_is_framed_as_sent_while_you_were_working` — second
-  prompt starts with `(sent while you were working: `; first is verbatim.
-- `test_an_immediate_message_is_marked_eyes_and_a_queued_one_hourglass_then_eyes`
-  — inspect `FakeTelegram.reactions` order. For the queued one, ⏳ comes
-  before 👀 even when the reaction call yields.
-- `test_a_failed_reaction_does_not_block_the_turn` — set `reaction_error`;
-  message still answered, `reaction_failed` logged at WARNING.
-- `test_a_long_turn_in_one_chat_does_not_delay_another_chat` — hold chat A's
-  turn; submit chat B's message; assert B is answered while A is still held.
-- `test_polling_continues_while_a_turn_is_running` — hold a turn; the poll loop
-  still calls `get_updates` for the next batch.
-- `test_a_failed_item_does_not_wedge_the_chat_queue` — first turn raises or
-  fails; a later queued message still runs and is answered.
-- `test_a_failed_turn_leaves_its_update_unhandled_while_the_queue_drains` —
-  re-exercise the L7 frontier rule with the real queue: first message fails
-  while a second is queued; the second still answers, the failed update stays
-  unhandled.
-- `test_messages_sent_before_and_after_still_run_in_arrival_order` — verify
-  order by inspecting `FakePi.started` prompts.
-- `test_one_worker_per_chat_ends_when_drained` — indirectly: idle chat's worker
-  task completes, next submit starts a new one (you can inspect
-  `scheduler._workers[chat].task` or assert via behaviour; keep tests mostly
-  black-box).
+- **HTTP-boundary request test** — `test_set_reaction_sends_one_emoji`.
+  - **Call under test:** `await client.set_reaction(chat_id=7, message_id=9,
+    emoji="👀")`.
+  - **Setup:** recording `MockTransport` returning `ok: true`; error case
+    checks scrubbing.
+  - **Assert:** request path ends with `/setMessageReaction`; JSON body has
+    `chat_id`, `message_id`, and
+    `reaction == [{"type": "emoji", "emoji": "👀"}]`; no token leak in any
+    error.
+
+Tests in `tests/test_bridge.py` (bridge integration tests with real `Bridge`
+and `Scheduler`, in-memory `FakeTelegram`/`FakePi`, no HTTP/subprocess):
+
+- **Bridge integration test** —
+  `test_a_second_message_arrives_while_the_first_is_running`.
+  - **Call under test:** `Bridge.run()` receiving message 1 then message 2;
+    `FakePi.hold()` holds turn 1 open.
+  - **Setup:** two allowlisted updates queued so message 2 arrives while turn 1
+    is running; release turn 1 after asserting not started.
+  - **Assert:** message 2 is queued (⏳ reaction), not started while turn 1 is
+    held; after release, turns start in order with the right prompts and both
+    answers are sent.
+- **Bridge integration test** —
+  `test_two_messages_in_one_chat_never_run_two_pi_processes_at_once`.
+  - **Call under test:** `Bridge.run()` with two messages in one chat.
+  - **Setup:** use `FakePi.hold`/`max_active_by_session` or gates.
+  - **Assert:** `max_active_by_session` maximum is 1; both prompts delivered in
+    order and both answered.
+- **Bridge integration test** —
+  `test_a_queued_message_is_framed_as_sent_while_you_were_working`.
+  - **Call under test:** `Bridge.run()` with message 2 arriving while message 1
+    runs.
+  - **Setup:** first turn held so second is queued; inspect
+    `FakePi.started` prompts after release.
+  - **Assert:** first prompt is verbatim; second starts with
+    `(sent while you were working: ` and contains its text.
+- **Bridge integration test** —
+  `test_an_immediate_message_is_marked_eyes_and_a_queued_one_hourglass_then_eyes`.
+  - **Call under test:** `Bridge.run()` with one immediate and one queued
+    message.
+  - **Setup:** hold message 1; message 2 arrives while held; FakeTelegram
+    reaction call yields.
+  - **Assert:** `FakeTelegram.reactions` order is `👀` for message 1, then for
+    message 2 ⏳ before 👀.
+- **Bridge integration/logging test** — `test_a_failed_reaction_does_not_block_the_turn`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.reaction_error` set.
+  - **Setup:** one allowlisted message; logger captures events.
+  - **Assert:** message is still answered; `reaction_failed` logged at WARNING.
+- **Bridge integration test** —
+  `test_a_long_turn_in_one_chat_does_not_delay_another_chat`.
+  - **Call under test:** `Bridge.run()` with chat A held and chat B available.
+  - **Setup:** `FakePi.hold()` holds chat A's turn; submit chat B's message.
+  - **Assert:** chat B is answered while chat A's turn is still held.
+- **Bridge integration test** — `test_polling_continues_while_a_turn_is_running`.
+  - **Call under test:** `Bridge.run()` with a held turn.
+  - **Setup:** `FakeTelegram` records offsets; `FakePi` holds turn 1.
+  - **Assert:** the loop still calls `get_updates` for the next batch while the
+    turn is running.
+- **Bridge integration failure test** — `test_a_failed_item_does_not_wedge_the_chat_queue`.
+  - **Call under test:** `Bridge.run()` with first turn failing and a second
+    queued message.
+  - **Setup:** `FakePi` first result fails/raises; second succeeds.
+  - **Assert:** later queued message still runs and is answered.
+- **Bridge integration/frontier test** —
+  `test_a_failed_turn_leaves_its_update_unhandled_while_the_queue_drains`.
+  - **Call under test:** `Bridge.run()` with a failing first update and a
+    queued second update.
+  - **Setup:** real `StateStore` on `tmp_path`; first `FakePi` result fails,
+    second succeeds.
+  - **Assert:** second is answered; persisted frontier remains behind the
+    failed update (unhandled).
+- **Bridge integration test** —
+  `test_messages_sent_before_and_after_still_run_in_arrival_order`.
+  - **Call under test:** `Bridge.run()` with several messages in one chat.
+  - **Setup:** one held turn so later messages queue behind it.
+  - **Assert:** `FakePi.started` prompts are in arrival order.
+- **Scheduler/bridge worker-lifecycle test** —
+  `test_one_worker_per_chat_ends_when_drained`.
+  - **Call under test:** `await Scheduler.submit(update)` (or `Bridge.run()`
+    driving one chat) with a simple `run_message` callback.
+  - **Setup:** one chat with one message that completes; if testing directly,
+    inspect `scheduler._workers[chat].task` after it drains.
+  - **Assert:** the idle chat's worker task has completed; a subsequent submit
+    starts a fresh worker (via observable `run_message` invocation or task
+    identity), not a stranded queue item.
 
 ## Build it
 

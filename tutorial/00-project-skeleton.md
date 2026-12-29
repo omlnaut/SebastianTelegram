@@ -129,18 +129,64 @@ Ignore `.venv/`, `__pycache__/`, `*.egg-info/`, `.pytest_cache/`, `build/`,
 
 ## Write these failing tests first
 
+### Create the importable skeleton first
+
+Create a minimal package that can be installed and imported, but deliberately
+leave the three things these tests pin unfinished. Otherwise the tests stop at
+import with `ModuleNotFoundError` instead of failing on the behaviour they are
+supposed to check.
+
+Files to create:
+
+- `pyproject.toml`: a valid build setup with `[build-system]`, `[project]`
+  (`name = "sebastian-telegram"`, `version = "0.1.0"`,
+  `requires-python = ">=3.12"`), `dev = ["pytest>=8"]`, and
+  `[tool.setuptools.packages.find] where = ["src"]`. Leave out
+  `[project.scripts]` for now — the console-script test is supposed to fail
+  until you add it in “Build it”.
+- `src/sebastian_telegram/__init__.py`: `__version__ = ""` as a placeholder, so
+  the version test collects and fails its assertion.
+- `src/sebastian_telegram/main.py`: an empty module for now (no `cli` yet), so
+  the entrypoint test collects and fails on the missing callable.
+
+Then install the skeleton editable (needed so `sebastian_telegram` is
+importable under the `src/` layout):
+
+```bash
+.venv/bin/pip install -e '.[dev]'
+```
+
+Do not add `__main__.py` yet; you add it under “Build it”. The skeleton is only
+the installable shell the tests import and read.
+
+### Tests
+
+Each test below names the test type, the thing under test, its setup, and what
+it asserts:
+
+- **Package/import test** — `test_package_imports_and_exposes_a_version`.
+  - **Call under test:** `import sebastian_telegram` and read
+    `sebastian_telegram.__version__`.
+  - **Setup:** the editable-installed skeleton package.
+  - **Assert:** importing succeeds and `__version__` is a non-empty string.
+- **Entrypoint import test** — `test_module_entrypoint_exists`.
+  - **Call under test:** `import sebastian_telegram.main` and access
+    `sebastian_telegram.main.cli`.
+  - **Setup:** the same editable-installed skeleton.
+  - **Assert:** `cli` exists and is callable (calling it with no arguments
+    returns without raising).
+- **Static packaging test (no package import needed)** —
+  `test_console_script_points_at_cli`.
+  - **Call under test:** read the repo's `pyproject.toml` with `tomllib.load`.
+  - **Setup:** the repo checkout; no installed code required.
+  - **Assert:** `[project.scripts]["sebastian-telegram"] ==
+    "sebastian_telegram.main:cli"`. This pins the contract the systemd unit
+    relies on.
+
 Create `tests/test_skeleton.py` (and `tests/__init__.py` if you want a test
-package):
-
-- `test_package_imports_and_exposes_a_version` — importing
-  `sebastian_telegram` works and `__version__` is a non-empty string.
-- `test_module_entrypoint_exists` — `sebastian_telegram.main.cli` is callable.
-- `test_console_script_points_at_cli` — read `pyproject.toml` with `tomllib`
-  and assert `[project.scripts]["sebastian-telegram"] ==
-  "sebastian_telegram.main:cli"`. This pins the contract the systemd unit
-  relies on.
-
-Run `pytest`; the tests fail because the package does not exist yet.
+package) with these tests. Run `pytest`; the tests should collect and fail
+inside their bodies (empty `__version__`, missing `cli`, missing script entry),
+not during import.
 
 ## Build it
 

@@ -134,57 +134,186 @@ that update's id.
 
 ## Write these failing tests first
 
-In `tests/test_config.py` (state config moves here from the earlier config
-lessons — they did not need it yet):
+### Create the importable skeleton and test doubles first
 
-- `test_default_state_path_uses_home_and_xdg_state_home` — with only `HOME`,
-  `$HOME/.local/state/sebastian-telegram/state.json`; with `XDG_STATE_HOME`,
-  uses that.
-- `test_explicit_state_path_wins_and_writability_is_checked_on_its_parent` —
-  set `STATE_DIR` to one temp path and `STATE_PATH` to a different writable
-  location; startup succeeds and uses the explicit path. Point `STATE_PATH` at
-  a path whose parent is a regular file (or an unwritable directory) and assert
-  `ConfigError`.
-- `test_missing_state_directory_is_created_with_mode_0700`.
+Add the state config field and the state-store/port shells before writing the
+tests. Keep method bodies dummy (`raise NotImplementedError`) and let
+constructors accept/store arguments.
 
-`tests/test_state.py`:
+`src/sebastian_telegram/config.py`: add `state_path: Path` to `Config` (keep
+`load_config` constructible with a placeholder until you implement the path
+resolution and writability probe).
 
-- `test_missing_state_file_is_a_fresh_state` — `offset() is None`.
-- `test_missing_state_file_is_logged_and_starts_clean` — WARNING
-  `state_reinitialised reason=missing`.
-- `test_state_round_trips_offset` — save then reload in a new `StateStore`
-  gives the same offset.
-- `test_corrupt_state_file_is_reinitialised_not_fatal` — write `not json` (and
-  valid JSON with wrong shape/truncated) → fresh state, logged reason
-  `corrupt`.
-- `test_a_truncated_state_file_starts_cleanly_with_a_log`.
-- `test_a_leftover_half_written_temp_file_does_not_stop_startup`.
-- `test_state_file_mode_is_private` — saved file is `0600`, directory `0700`.
+`src/sebastian_telegram/state.py`:
 
-`tests/test_bridge.py`:
+```python
+@dataclass
+class State:
+    offset: int | None = None
 
-- `test_handled_updates_advance_the_persisted_frontier_across_a_restart` —
-  after handling updates 1–2, state offset is 3; a new bridge polls with
-  offset 3 and does not discard the backlog.
-- `test_a_message_left_unhandled_when_killed_is_redelivered` — simulate a turn
-  held open / process killed before handling finishes; the persisted offset is
-  still at/before that update; a new bridge polls from there and handles it.
-- `test_a_failed_turn_leaves_its_update_unhandled_while_later_messages_run` —
-  first update fails, a later update succeeds → offset does not advance past
-  the failed update, while the later message is still handled and answered.
-  (L8 re-tests this with the real per-chat queue.)
-- `test_a_failed_delivery_is_not_retried_and_leaves_the_update_unhandled` —
-  send fails once (no bridge retry), offset stays at/before the update.
-- `test_unhandled_after_successful_siblings_keeps_frontier_at_the_earliest` —
-  update with id X fails, later id Y succeeds → persisted frontier is X (not
-  Y+1).
-- `test_first_start_discards_the_pending_backlog` — no persisted state yet;
-  pre-existing update is not answered; a later message is; the persisted
-  offset is past the discarded batch. Flip L4's temporary test
-  `test_first_start_answers_a_pre_existing_update_for_now`.
-- `test_a_failed_poll_while_discarding_the_backlog_still_discards_it` — the
-  first zero-timeout poll raises `TelegramError`; the drain retries and still
-  ends at the right offset.
+class StateStore:
+    def __init__(self, path: Path, logger: logging.Logger | None = None) -> None:
+        ...  # accept/store; no file I/O yet
+    def load(self) -> State:
+        raise NotImplementedError
+    def save(self, state: State) -> None:
+        raise NotImplementedError
+    def offset(self) -> int | None:
+        raise NotImplementedError
+    def set_offset(self, offset: int | None) -> None:
+        raise NotImplementedError
+    def persist(self) -> None:
+        raise NotImplementedError
+```
+
+`src/sebastian_telegram/bridge.py`: extend the bridge constructor with the state
+port and keep its loop entry point:
+
+```python
+class Bridge:
+    def __init__(
+        self,
+        config: Config,
+        telegram: Telegram,
+        pi: Pi,
+        clock: Clock,
+        state: StateStore,
+        logger: logging.Logger,
+    ) -> None:
+        ...
+
+    async def run(self) -> None:
+        raise NotImplementedError
+```
+
+The frontier bookkeeping (`_frontier`, `_runtime_offset`, `_unhandled`,
+`_next_frontier`, `_set_frontier`, `_handle_update_safely`) is internal; tests
+observe it through `StateStore` and `Bridge.run()`. `main.build_service` builds
+the `StateStore` internally, so its public signature does not change from L5.
+
+No new test-double class is needed beyond L4/L5: use a fresh `tmp_path` state
+file per test and a logger capturing events. Existing `FakeTelegram.fail_polls` /
+`FakePi` failures provide the failure scenarios.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+In `tests/test_config.py` (unit/config tests calling `load_config(env=...)`):
+
+- **Unit/config test** — `test_default_state_path_uses_home_and_xdg_state_home`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** env with only `HOME=/tmp/home`, then env with
+    `XDG_STATE_HOME=/tmp/state`.
+  - **Assert:** first resolves `$HOME/.local/state/sebastian-telegram/state.json`;
+    second uses `$XDG_STATE_HOME/sebastian-telegram/state.json`.
+- **Unit/config test** —
+  `test_explicit_state_path_wins_and_writability_is_checked_on_its_parent`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** `STATE_DIR` points to one writable temp path and `STATE_PATH`
+    to another; second case points `STATE_PATH`'s parent at a regular file (or
+    unwritable directory).
+  - **Assert:** first succeeds with the explicit path; second raises
+    `ConfigError` mentioning the path.
+- **Unit/config test** — `test_missing_state_directory_is_created_with_mode_0700`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** state parent directory does not exist yet.
+  - **Assert:** directory is created with mode `0700`.
+
+In `tests/test_state.py` (unit tests of `StateStore` against temp files in
+`tmp_path`):
+
+- **Unit/state test** — `test_missing_state_file_is_a_fresh_state`.
+  - **Call under test:** `StateStore(path).load()`, then `.offset()`.
+  - **Setup:** path does not exist.
+  - **Assert:** `offset() is None`.
+- **Unit/state/logging test** — `test_missing_state_file_is_logged_and_starts_clean`.
+  - **Call under test:** `StateStore(path, logger=logger).load()`.
+  - **Setup:** missing file; capturing logger.
+  - **Assert:** WARNING event `state_reinitialised reason=missing` is logged.
+- **Unit/state round-trip test** — `test_state_round_trips_offset`.
+  - **Call under test:** `store.save(State(offset=...))` then a new
+    `StateStore(path).load()`.
+  - **Setup:** fresh `tmp_path` state file.
+  - **Assert:** reloaded store reports the same offset.
+- **Unit/state recovery test** — `test_corrupt_state_file_is_reinitialised_not_fatal`.
+  - **Call under test:** `StateStore(path, logger=logger).load()`.
+  - **Setup:** state file containing `not json` (and separate cases with valid
+    JSON of wrong shape/truncated).
+  - **Assert:** returns fresh state, logs reason `corrupt`, does not raise.
+- **Unit/state recovery test** — `test_a_truncated_state_file_starts_cleanly_with_a_log`.
+  - **Call under test:** `StateStore(path, logger=logger).load()`.
+  - **Setup:** truncated partial JSON file.
+  - **Assert:** fresh state and the recovery warning log; no exception.
+- **Unit/state recovery test** —
+  `test_a_leftover_half_written_temp_file_does_not_stop_startup`.
+  - **Call under test:** `StateStore(path).load()`.
+  - **Setup:** a leftover `.state-*.tmp` file next to the real/missing state
+    file.
+  - **Assert:** load returns fresh/valid state without failing or treating the
+    temp as the state.
+- **Unit/state permission test** — `test_state_file_mode_is_private`.
+  - **Call under test:** `StateStore(path).save(State(...))`.
+  - **Setup:** fresh temp directory.
+  - **Assert:** saved file mode is `0600` and directory mode is `0700`.
+
+In `tests/test_bridge.py` (bridge integration/restart tests with real
+`StateStore` on `tmp_path`, `FakeTelegram`, `FakePi`, no HTTP/subprocess):
+
+- **Bridge integration/restart test** —
+  `test_handled_updates_advance_the_persisted_frontier_across_a_restart`.
+  - **Call under test:** run a `Bridge` to completion for updates 1–2, then
+    construct/run a new `Bridge` using the same state path.
+  - **Setup:** queued updates 1–2, then check persisted `offset`; next bridge
+    observes its `get_updates` call offset.
+  - **Assert:** state offset is 3; the new bridge polls with offset 3 and does
+    not discard the backlog.
+- **Bridge integration/restart test** —
+  `test_a_message_left_unhandled_when_killed_is_redelivered`.
+  - **Call under test:** run a `Bridge` with a turn held open, cancel/stop
+    before handling finishes, then start a new `Bridge` on the same state path.
+  - **Setup:** `FakePi` gate holds handling; inspect persisted offset; release
+    second bridge with same update queued.
+  - **Assert:** persisted offset is at/before that update; the new bridge polls
+    from there and handles it.
+- **Bridge integration failure test** —
+  `test_a_failed_turn_leaves_its_update_unhandled_while_later_messages_run`.
+  - **Call under test:** `Bridge.run()` with a failing first update and a
+    succeeding second update.
+  - **Setup:** first `FakePi` result fails, second succeeds.
+  - **Assert:** offset does not advance past the failed update; the later
+    message is handled and answered. (L8 re-tests with the real queue.)
+- **Bridge integration failure test** —
+  `test_a_failed_delivery_is_not_retried_and_leaves_the_update_unhandled`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.fail_sends` failing
+    once.
+  - **Setup:** one update producing one send attempt.
+  - **Assert:** no bridge-level retry; persisted offset stays at/before that
+    update.
+- **Bridge integration frontier test** —
+  `test_unhandled_after_successful_siblings_keeps_frontier_at_the_earliest`.
+  - **Call under test:** `Bridge.run()` with update X failing and later id Y
+    succeeding.
+  - **Setup:** two updates in the same batch, X fails, Y succeeds.
+  - **Assert:** persisted frontier is X, not Y+1.
+- **Bridge integration backlog test** —
+  `test_first_start_discards_the_pending_backlog`.
+  - **Call under test:** `Bridge.run()` with no persisted state and a
+    pre-existing queued update, then a later message.
+  - **Setup:** fresh temp state path; `FakeTelegram` first returns the backlog
+    batch for the zero-timeout drain, then returns the later message; assert
+    first poll timeout is 0.
+  - **Assert:** pre-existing update is not answered; later message is; persisted
+    offset is past the discarded batch. Flip L4's temporary test
+    `test_first_start_answers_a_pre_existing_update_for_now`.
+- **Bridge integration failure test** —
+  `test_a_failed_poll_while_discarding_the_backlog_still_discards_it`.
+  - **Call under test:** `Bridge.run()` during first-start backlog discard.
+  - **Setup:** `FakeTelegram.fail_polls` raises `TelegramError` on the first
+    zero-timeout poll; second poll returns a backlog batch.
+  - **Assert:** drain retries with the same runtime offset and ends at the right
+    persisted offset.
 
 ## Build it
 

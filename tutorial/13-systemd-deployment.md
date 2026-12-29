@@ -174,59 +174,134 @@ failure, not a crash).
 `tests/unitfile.py` parses the shipped unit with `configparser` (careful:
 systemd units are INI-like, but `configparser` can read sections/keys; if a
 key is repeated or malformed, switch to a small manual parser). Expose
-`ROOT` and `read_unit()` returning sections as dicts.
-
-`tests/test_systemd_unit.py`:
-
-- `test_the_unit_runs_the_real_entrypoint_without_a_shell_wrapper` —
-  `ExecStart` is an absolute path, no shell/shlex splitting needed, matches the
-  console script path under `/home/pi/.local/bin/`.
-- `test_the_entrypoint_matches_the_console_script_pyproject_declares` — parse
-  `pyproject.toml` (`tomllib`) to get `[project.scripts]`
-  `sebastian-telegram = "sebastian_telegram.main:cli"` and assert the unit's
-  `ExecStart` basename is the script name (`sebastian-telegram`) and the path
-  is `~/.local/bin/<script>`.
-- `test_the_unit_restarts_always_without_a_start_limit` — `Restart=always`,
-  `RestartSec=5` (numeric and `<= 10`), `StartLimitIntervalSec=0`,
-  `TimeoutStopSec` present.
-- `test_the_unit_runs_as_the_non_root_pi_user_in_the_pi_home` — `User=pi`,
-  `Group=pi`, `WorkingDirectory=/home/pi`, `Environment` contains `HOME=/home/pi`.
-- `test_the_journal_identifier_is_stable_and_explicit` —
-  `SyslogIdentifier=sebastian-telegram`, stdout/stderr journal.
-- `test_the_unit_reads_the_shipped_environment_file` — `EnvironmentFile` points
-  at `/etc/sebastian-telegram/env`.
-- `test_the_environment_file_sets_token_path_allowlist_and_paths` — shipped env
-  sets allowlist, token file, state dir, vault dir, pi bin.
-- `test_the_environment_file_only_sets_variables_the_config_reads` — every key
-  in the env file is one of the known `SEBASTIAN_TELEGRAM_*` names from
-  `config.py`.
-- `test_the_environment_file_has_no_token_in_it` — no value looks like a bot
-  token (e.g. `digits:chars`), and no key contains `TOKEN` except
-  `..._TOKEN_FILE` pointing at a path.
-- `test_the_shipped_environment_file_boots_a_valid_configuration` — feed the
-  shipped env values (with `HOME` substituted to a tmp dir and a temp token file
-  mode `600`) to `load_config()`; it validates, proving the shipped defaults are
-  not broken.
-- `test_systemd_accepts_the_unit_file` — run `systemd-analyze verify` on the
-  unit if the binary is available (skip if missing/not systemd, or if running
-  in a container where verify needs privileges); pass any `deploy/` path
-  assumptions.
-- `test_the_acceptance_script_is_runnable_and_valid_bash` — file has a shebang,
-  is executable (`mode & 0o111`), and `bash -n deploy/acceptance.sh` succeeds.
-
-Also update `tests/test_service_restart.py` from L12 to read `RestartSec` from
-the unit (via `tests/unitfile.py`), assert it is `<= ACCEPTANCE_SECONDS`, and
-sleep that long between kill and restart. That makes the unit's restart delay
-and the application's restart proof one contract.
+`ROOT` and `read_unit()` returning sections as dicts. The static unit/env
+checks, the optional `systemd-analyze verify` check, the shell syntax check,
+and the L12 restart-budget update are listed with their setups and assertions
+under “Write these failing tests first” below.
 
 ## Write these failing tests first
 
-Write the tests above (you'll write the unit/env/acceptance files to make them
-pass). For the systemd-analyze test, decide whether it skips or runs on your
-host; the reference skips cleanly if the tool or environment isn't suitable.
+### Create the test helper structure first
+
+This lesson's integration target is the shipped systemd unit and environment
+file; those files are deliberately absent until “Build it”, so the unit tests
+should fail on their missing content rather than on missing Python imports. The
+only new code structure to stub before writing tests is the parser helper:
+
+`tests/unitfile.py`:
+
+```python
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+def read_unit() -> dict[str, dict[str, str]]:
+    """Parse deploy/systemd/sebastian-telegram.service into section -> key/value."""
+    raise NotImplementedError
+```
+
+The shipped files under test (create them only in “Build it”):
+
+- `deploy/systemd/sebastian-telegram.service`
+- `deploy/systemd/sebastian-telegram.env`
+- `deploy/acceptance.sh` (executable, bash syntax)
+- `deploy/README.md`
+
+For the `systemd-analyze` test, decide whether it skips or runs on your host;
+the reference skips cleanly if the tool or environment isn't suitable.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
+In `tests/test_systemd_unit.py` (static/systemd-config tests reading shipped
+files and `pyproject.toml`; no service is started):
+
+- **Static unit-file test** —
+  `test_the_unit_runs_the_real_entrypoint_without_a_shell_wrapper`.
+  - **Call under test:** `read_unit()` from `tests/unitfile.py`.
+  - **Setup:** shipped `deploy/systemd/sebastian-telegram.service`.
+  - **Assert:** `[Service] ExecStart` is an absolute path with no shell
+    (`sh|bash|...`) wrapper and under `/home/pi/.local/bin/`.
+- **Static cross-file test** —
+  `test_the_entrypoint_matches_the_console_script_pyproject_declares`.
+  - **Call under test:** `read_unit()` + `tomllib.load(pyproject.toml)`.
+  - **Setup:** shipped unit and repo `pyproject.toml`.
+  - **Assert:** pyproject console script is `sebastian-telegram =
+    "sebastian_telegram.main:cli"`; unit `ExecStart` basename is
+    `sebastian-telegram` and path is `~/.local/bin/<script>`.
+- **Static supervision test** —
+  `test_the_unit_restarts_always_without_a_start_limit`.
+  - **Call under test:** `read_unit()`.
+  - **Setup:** shipped unit.
+  - **Assert:** `Restart=always`, `RestartSec=5` (numeric and `<= 10`),
+    `StartLimitIntervalSec=0`, and `TimeoutStopSec` present.
+- **Static identity test** —
+  `test_the_unit_runs_as_the_non_root_pi_user_in_the_pi_home`.
+  - **Call under test:** `read_unit()`.
+  - **Setup:** shipped unit.
+  - **Assert:** `User=pi`, `Group=pi`, `WorkingDirectory=/home/pi`, and
+    `Environment` contains `HOME=/home/pi`.
+- **Static logging test** — `test_the_journal_identifier_is_stable_and_explicit`.
+  - **Call under test:** `read_unit()`.
+  - **Setup:** shipped unit.
+  - **Assert:** `SyslogIdentifier=sebastian-telegram`; stdout/stderr are
+    `journal`.
+- **Static environment wiring test** —
+  `test_the_unit_reads_the_shipped_environment_file`.
+  - **Call under test:** `read_unit()`.
+  - **Setup:** shipped unit.
+  - **Assert:** `EnvironmentFile=/etc/sebastian-telegram/env`.
+- **Static env-file test** —
+  `test_the_environment_file_sets_token_path_allowlist_and_paths`.
+  - **Call under test:** parse `deploy/systemd/sebastian-telegram.env` (inline
+    in the test).
+  - **Setup:** shipped env file.
+  - **Assert:** sets allowlist, token file, state dir, vault dir, and pi bin.
+- **Static env-file/config contract test** —
+  `test_the_environment_file_only_sets_variables_the_config_reads`.
+  - **Call under test:** parse shipped env file + inspect known config names in
+    `config.py`.
+  - **Setup:** shipped env file and repo config source.
+  - **Assert:** every key is one of the known `SEBASTIAN_TELEGRAM_*` names from
+    `config.py`.
+- **Static secret audit test** —
+  `test_the_environment_file_has_no_token_in_it`.
+  - **Call under test:** parse shipped env file.
+  - **Setup:** shipped env file.
+  - **Assert:** no value looks like a bot token (`digits:chars`) and no key
+    contains `TOKEN` except `..._TOKEN_FILE` pointing at a path.
+- **Startup seam test (`load_config`)** —
+  `test_the_shipped_environment_file_boots_a_valid_configuration`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** values from shipped env file with `HOME` substituted to a
+    `tmp_path` and a temp token file mode `600`.
+  - **Assert:** returns a valid `Config` with no `ConfigError`.
+- **Optional external-tool test** — `test_systemd_accepts_the_unit_file`.
+  - **Call under test:** subprocess `systemd-analyze verify` on the shipped
+    unit (skip cleanly if binary/host prerequisites are unavailable).
+  - **Setup:** shipped unit file.
+  - **Assert:** command exits 0 (or test is skipped for environment reasons).
+- **Shell script test** —
+  `test_the_acceptance_script_is_runnable_and_valid_bash`.
+  - **Call under test:** inspect file mode/shebang and run `bash -n
+    deploy/acceptance.sh`.
+  - **Setup:** shipped acceptance script.
+  - **Assert:** has shebang, executable bits set (`mode & 0o111`), and
+    `bash -n` exits 0.
+
+In `tests/test_service_restart.py` (update the L12 real-process restart test):
+
+- **Real-process restart contract test** — the existing
+  `test_a_sigkilled_bridge_is_back_within_ten_seconds_and_answers_the_next_message`.
+  - **Call under test:** its restart delay / restart-budget assertion.
+  - **Setup:** read `RestartSec` from the shipped unit via `tests/unitfile.py`.
+  - **Assert:** the unit's `RestartSec <= ACCEPTANCE_SECONDS` (10 s), and sleep
+    that long between kill and restart instead of a hardcoded 5 s.
 
 Before writing the unit, verify the test fails for the right reason: unit file
-missing. Then create the files.
+missing. Then create the files in “Build it”.
 
 ## Build it
 

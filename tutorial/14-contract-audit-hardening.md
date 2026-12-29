@@ -121,95 +121,226 @@ Some of these may already pass from earlier lessons; if so, verify they are
 genuinely testing the edge. If any fails, you have found a real hole — fix it
 in this lesson.
 
+### Confirm the test structure first
+
+This is an audit lesson: no new production classes or signatures are
+introduced. Before writing the tests, confirm the structures they bind to are
+in place from earlier lessons:
+
+- Production names/signatures already imported by tests: `load_config`,
+  `ConfigError`, `serve(env)`, `cli()`, `build_service`, `Bridge.run()`,
+  `Scheduler.submit`/`submit_new`/`stop`/`status`, `StateStore` methods,
+  `BotApiClient` (with retry constructor options), `Update`, `TurnResult`,
+  `parse_command`, `status_line`, `frame_prompt`, plus the pure delivery helpers
+  from L5 (`answer_filename`, `failure_notice`, `truncation_warning`).
+- Test doubles already in `tests/fakes.py`: `FakeTelegram` (`sent`,
+  `documents`, `reactions`, `offsets`, `fail_polls`, `fail_sends`,
+  `send_started`, `send_gate`), `FakePi` (`started`, `hold`/`release`,
+  `max_active_by_session`, `fail_next`), `FakeClock` (`wall`, `mono`),
+  `RecordingSleeper`, and the `update(...)` helper. L12 adds `FakeBotApi` +
+  `service_env`; L13 adds `tests/unitfile.py`.
+- If a test needs a failure that a fake does not expose (for example a
+  `StateStore.start_new_session` that raises, or a send gate in flight), add a
+  test-local fake/monkeypatch rather than a new production placeholder.
+- Keep the seam explicit in each test: pure helper unit test, HTTP-boundary
+  `BotApiClient` + `MockTransport`, port-level `Bridge`/`Scheduler` + fakes,
+  real-process `python -m sebastian_telegram` (L12), or static file/config test.
+
+### Tests
+
+Each entry names the test type/seam, the call under test, its setup, and the
+assertions:
+
 ### Config and startup seam
 
-- `test_explicit_state_path_outside_state_dir_is_probed_on_its_own_parent` —
-  `STATE_DIR` points somewhere writable, `STATE_PATH` points under a path whose
-  parent is a regular file; `load_config` raises `ConfigError` mentioning the
-  path. Then make that parent writable and assert startup succeeds and uses the
-  explicit path.
-- `test_serve_fails_before_any_poll_on_each_misconfiguration` — parameterise
-  missing token file, loose token mode, invalid allowlist, unwritable state
-  path; call `serve(env)` with a fake/instrumented config and assert
-  `ConfigError` before any `get_updates`.
-- `test_cli_exits_one_without_traceback_on_config_error` — capture stderr;
-  assert the `sebastian-telegram:` prefix and no `Traceback`.
-- `test_shipped_env_file_boots_a_valid_configuration` (if you did L13) still
-  holds after any config changes.
+- **Unit/config test** —
+  `test_explicit_state_path_outside_state_dir_is_probed_on_its_own_parent`.
+  - **Call under test:** `load_config(env=...)`.
+  - **Setup:** `STATE_DIR` writable; `STATE_PATH` whose parent is a regular
+    file; second case makes that parent writable.
+  - **Assert:** first raises `ConfigError` mentioning the path; second succeeds
+    and uses the explicit path.
+- **Startup seam test (`serve`)** —
+  `test_serve_fails_before_any_poll_on_each_misconfiguration`.
+  - **Call under test:** `await serve(env)`.
+  - **Setup:** parameterise missing token file, loose token mode (0644),
+    invalid allowlist, unwritable state path; instrument/replace the Bot API
+    endpoint so any `get_updates` call is observable.
+  - **Assert:** each raises `ConfigError` before any `get_updates` is called.
+- **CLI boundary test (`cli`)** —
+  `test_cli_exits_one_without_traceback_on_config_error`.
+  - **Call under test:** `cli()` with bad env / `ConfigError` path.
+  - **Setup:** capture stderr.
+  - **Assert:** exits code 1, stderr starts `sebastian-telegram:`, no
+    `Traceback`.
+- **Startup/config regression test (`load_config`)** —
+  `test_shipped_env_file_boots_a_valid_configuration` (if you did L13).
+  - **Call under test:** `load_config(env=...)` with values read from the
+    shipped env file.
+  - **Setup:** substitute `HOME` to `tmp_path`, create token file mode `600`.
+  - **Assert:** still returns a valid `Config` after any config changes.
 
 ### Retry ownership and protocol
 
-- `test_bridge_does_no_retry_of_its_own_when_polling_fails` — `FakeTelegram`
-  raises `TelegramError` on each poll; assert each call corresponds to one loop
-  iteration (no hidden sleep/retry inside `Bridge`), one `poll_failed` log per
-  terminal poll, and a later successful poll still works. A recording sleeper
-  in the adapter should show retry delays only from the adapter.
-- `test_get_updates_never_sends_allowed_updates` — inspect recorded request
-  bodies from the local fake Bot API for every method.
-- `test_a_429_retry_after_is_not_multiplied_by_a_bridge_retry` — 429 then
-  success: exactly two server requests and one wait, not a storm.
-- `test_a_failed_delivery_does_not_retry_send_message_and_leaves_update_unhandled`
-  — `sendMessage` raises an ambiguous transport error; server saw one request;
-  update remains unhandled at the frontier.
-- `test_poll_failure_during_backlog_drain_retries_drain_not_service_loop` —
-  drain poll fails once, then returns backlog; the backlog is discarded and
-  the first serving poll uses the resulting offset.
+- **Bridge integration/logging test** —
+  `test_bridge_does_no_retry_of_its_own_when_polling_fails`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.fail_polls`
+    configured to raise `TelegramError` on each poll.
+  - **Setup:** capturing logger; later queue a successful poll. Optionally use
+    `RecordingSleeper` in the adapter for a separate adapter test.
+  - **Assert:** each `FakeTelegram.get_updates` call corresponds to one loop
+    iteration (no bridge sleep/retry), one `poll_failed` per terminal poll, and
+    a later successful poll works; adapter retry delays come only from the
+    adapter.
+- **HTTP-boundary request test** — `test_get_updates_never_sends_allowed_updates`.
+  - **Call under test:** `BotApiClient.get_updates(...)` (and any other method
+    you want to pin) via `MockTransport` or L12's `FakeBotApi`.
+  - **Setup:** recording handler/server that captures every request body.
+  - **Assert:** no request body ever contains `allowed_updates`.
+- **HTTP-boundary retry test** —
+  `test_a_429_retry_after_is_not_multiplied_by_a_bridge_retry`.
+  - **Call under test:** `BotApiClient.send_message(...)`/`get_updates(...)`
+    with 429 then success, plus a bridge loop around it if exercising ownership.
+  - **Setup:** scripted 429 response with `retry_after`, then success; recorder.
+  - **Assert:** exactly two server requests and one wait, not a storm.
+- **Bridge + HTTP/adapter test** —
+  `test_a_failed_delivery_does_not_retry_send_message_and_leaves_update_unhandled`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.fail_sends` raising
+    an ambiguous transport error (or adapter + `FakeBotApi` scripted ambiguous
+    response).
+  - **Setup:** real `StateStore` on `tmp_path`; one update; server/fake records
+    send attempts.
+  - **Assert:** server saw one request (no duplicate), and the update remains
+    unhandled at the persisted frontier.
+- **Bridge integration/backlog test** —
+  `test_poll_failure_during_backlog_drain_retries_drain_not_service_loop`.
+  - **Call under test:** `Bridge.run()` on first start with
+    `FakeTelegram.fail_polls` failing once.
+  - **Setup:** first zero-timeout poll raises, second returns a backlog batch,
+    then a serving poll.
+  - **Assert:** drain retries, discards the backlog, and the first serving poll
+    uses the resulting offset.
 
 ### Frontier, queue and failure propagation
 
-- `test_a_failed_queued_turn_does_not_look_handled_and_the_queue_drains` —
-  message A runs and fails; message B was queued behind A; B still runs and is
-  answered; persisted frontier stays at/before A's update id.
-- `test_a_failed_marker_or_turn_still_advances_other_chats` — chat 7 update
-  fails; chat 8 update succeeds; frontier is min(unhandled), and chat 8's
-  answer is delivered.
-- `test_two_chats_with_out_of_order_failures_keep_earliest_frontier` — fail
-  update 10, succeed 11; persisted offset is 10; after restart 10 is
-  re-delivered and 11 may be answered again (assert the deliberate trade-off,
-  not a surprise duplicate).
-- `test_a_worker_failure_does_not_wedge_or_strand_the_next_enqueue` — rapid
-  enqueues while the first turn fails; every item is either handled or left
-  unhandled, none silently dropped.
-- `test_failure_notice_is_scrubbed_even_when_stderr_contains_the_token`.
+- **Bridge integration/queue test** —
+  `test_a_failed_queued_turn_does_not_look_handled_and_the_queue_drains`.
+  - **Call under test:** `Bridge.run()` with message A failing and message B
+    queued behind A.
+  - **Setup:** `FakePi` first result fails; second succeeds; real state path.
+  - **Assert:** B still runs and is answered; persisted frontier stays at/before
+    A's update id.
+- **Bridge integration/cross-chat frontier test** —
+  `test_a_failed_marker_or_turn_still_advances_other_chats`.
+  - **Call under test:** `Bridge.run()` with chat 7 update failing and chat 8
+    update succeeding.
+  - **Setup:** two allowlisted chats; first result fails, second succeeds.
+  - **Assert:** frontier is `min(unhandled)`; chat 8's answer is delivered.
+- **Bridge integration/restart frontier test** —
+  `test_two_chats_with_out_of_order_failures_keep_earliest_frontier`.
+  - **Call under test:** `Bridge.run()` with update 10 failing and update 11
+    succeeding, then a restart on the same state path.
+  - **Setup:** two chats/updates; real `StateStore`.
+  - **Assert:** persisted offset is 10; after restart 10 is re-delivered and 11
+    may be answered again (assert the deliberate trade-off, not a surprise
+    duplicate).
+- **Scheduler/bridge enqueue test** —
+  `test_a_worker_failure_does_not_wedge_or_strand_the_next_enqueue`.
+  - **Call under test:** `Scheduler.submit`/`Bridge.run()` with rapid enqueues
+    while the first turn fails.
+  - **Setup:** failing first `run_message`/`FakePi` result; several immediately
+    queued items.
+  - **Assert:** every item is either handled or left unhandled; none is
+    silently dropped; queue keeps draining.
+- **Bridge integration/scrubbing test** —
+  `test_failure_notice_is_scrubbed_even_when_stderr_contains_the_token`.
+  - **Call under test:** `Bridge.run()` with a failed `TurnResult` whose
+    `error_summary` contains the configured token.
+  - **Setup:** `Config.token = Secret(token)`; failing `FakePi` result.
+  - **Assert:** failure notice and logs contain no token.
 
 ### `/stop` races and completion
 
-- `test_stop_after_result_is_in_hand_but_before_delivery_finishes_keeps_the_answer`
-  — gate `sendMessage`; let the turn result resolve; send `/stop`; release
-  delivery; assert the answer is delivered, `/stop` says `nothing is running`,
-  and `terminate()` was not called. (Re-check the ordering of
-  `turn.completed = True` and the `stop_requested` branch.)
-- `test_stop_before_spawn_attaches_terminates_when_spawn_resolves` and
-  `test_stop_after_failed_spawn_settles_without_waiting_forever` — gates around
-  `FakePi.start`.
-- `test_stop_keeps_the_queue_and_only_its_own_chat` — already from L10; keep
-  the assertions focused on queue survival and cross-chat isolation.
+- **Bridge integration/race test** —
+  `test_stop_after_result_is_in_hand_but_before_delivery_finishes_keeps_the_answer`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.send_gate` holding
+    delivery after the turn result resolves, then `/stop`.
+  - **Setup:** gate `sendMessage`; wait for `send_started`; send `/stop`;
+    release gate.
+  - **Assert:** answer is delivered, `/stop` replies `nothing is running`, and
+    `terminate()` was not called. (Re-check the ordering of
+    `turn.completed = True` and the `stop_requested` branch.)
+- **Bridge integration/race tests** —
+  `test_stop_before_spawn_attaches_terminates_when_spawn_resolves` and
+  `test_stop_after_failed_spawn_settles_without_waiting_forever`.
+  - **Call under test:** `Bridge.run()` with gates around `FakePi.start` and
+    `FakePi.fail_next` (`OSError`).
+  - **Setup:** spawn blocked on an event or configured to fail; send `/stop`
+    before spawn settles.
+  - **Assert:** successful spawn terminates the attached handle; failed spawn
+    settles without waiting forever.
+- **Bridge integration/queue test** —
+  `test_stop_keeps_the_queue_and_only_its_own_chat`.
+  - **Call under test:** `Bridge.run()` with chat 7 running, chat 8 `/stop`,
+    and a queued correction in chat 7.
+  - **Setup:** held turn, queued message, cross-chat stop; release/gather.
+  - **Assert:** queue survives for chat 7 and chat 8's stop only affects chat 8.
 
 ### Reactions and command edge cases
 
-- `test_queued_reactions_are_ordered_hourglass_then_eyes_for_every_item` —
-  queue two messages behind a held turn; release; assert the reaction sequence
-  per message has ⏳ before 👀 (not just the first).
-- `test_a_failed_reaction_never_prevents_the_answer` — parameterise failure on
-  the enqueue reaction and on the pickup reaction.
-- `test_unknown_chats_cannot_use_new_stop_or_status` — parameterise each
-  command from a non-allowlisted chat: no send, no state change, no pi start.
-- `test_parse_command_handles_bot_suffix_case_and_whitespace` — `/new`,
-  `/new@bot`, `/NEW` (not matched), `/new extra`, leading whitespace; document
-  what is forwarded to `pi`.
+- **Bridge integration/reaction test** —
+  `test_queued_reactions_are_ordered_hourglass_then_eyes_for_every_item`.
+  - **Call under test:** `Bridge.run()` with two messages queued behind a held
+    turn, then release.
+  - **Setup:** `FakeTelegram.set_reaction` yields as in L8; inspect
+    `FakeTelegram.reactions` for each message.
+  - **Assert:** each queued message's sequence has ⏳ before 👀, not just the
+    first.
+- **Bridge integration/reaction test** — `test_a_failed_reaction_never_prevents_the_answer`.
+  - **Call under test:** `Bridge.run()` with `FakeTelegram.reaction_error`.
+  - **Setup:** parameterise failure on the enqueue reaction and on the pickup
+    reaction.
+  - **Assert:** the message is still answered in both cases; failure is logged.
+- **Bridge integration/filter test** — `test_unknown_chats_cannot_use_new_stop_or_status`.
+  - **Call under test:** `Bridge.run()` for each command from a non-allowlisted
+    chat.
+  - **Setup:** parameterise `/new`, `/stop`, `/status`; allowlist excludes the
+    chat.
+  - **Assert:** no send, no state change, no pi start.
+- **Unit/parser test** — `test_parse_command_handles_bot_suffix_case_and_whitespace`.
+  - **Call under test:** `parse_command(text)` directly.
+  - **Setup:** `"/new"`, `"/new@bot"`, `"/NEW"`, `"/new extra"`, leading
+    whitespace.
+  - **Assert:** pin each result and document what is forwarded to pi (for
+    example `"/NEW"` is returned as `"NEW"` and forwarded verbatim because
+    bridge comparison is lowercase exact).
 
 ### Secret and state audit
 
-- `test_token_absent_from_every_artefact` — run the real-process test (L12) or
-  reuse its log: assert the token value is not in logs, recorded fake-`pi`
-  argv or environment, config repr, state file, or env file; state file mode
-  `600`.
-- `test_corrupt_or_missing_state_at_restart_reinitialises_and_does_not_crash`
-  — restart with garbage state; logs `state_reinitialised`, service runs, and
-  a fresh start drains the backlog rather than answering old messages.
-- `test_a_finished_turn_is_never_reported_as_running` — after an answer is
-  delivered, `/status` says idle; while delivery is in flight, document your
-  chosen status semantics and test it consistently with `/stop`'s rule.
+- **Real-process/artefact audit test** — `test_token_absent_from_every_artefact`.
+  - **Call under test:** run L12's real-process restart scenario (or reuse its
+    temp log/state/fake-pi record).
+  - **Setup:** known token in token file; inspect log, fake-pi recorded argv and
+    environment, `repr(config)`, state file, and shipped env file.
+  - **Assert:** token value appears in none of them; state file mode `600`.
+- **Bridge integration/restart recovery test** —
+  `test_corrupt_or_missing_state_at_restart_reinitialises_and_does_not_crash`.
+  - **Call under test:** `Bridge.run()` or real service restart with garbage
+    state file.
+  - **Setup:** write `not json`/garbage to state path; start service with a
+    pre-existing backlog.
+  - **Assert:** logs `state_reinitialised`, service runs, and fresh start drains
+    backlog rather than answering old messages.
+- **Bridge integration/status test** —
+  `test_a_finished_turn_is_never_reported_as_running`.
+  - **Call under test:** `Bridge.run()` with one quick turn, then `/status`;
+    optionally also inspect `/status` while delivery is in flight using
+    `send_gate`.
+  - **Setup:** wait until answer delivered before status; for the in-flight
+    case gate delivery and query status.
+  - **Assert:** after delivery `/status` says idle; while delivery is in flight,
+    document your chosen status semantics and test consistently with `/stop`'s
+    rule.
 
 ## Build it
 
